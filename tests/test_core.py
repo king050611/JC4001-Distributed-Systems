@@ -122,7 +122,7 @@ def test_main_reports_invalid_config(caplog):
     assert "batch_size" in caplog.text
 
 
-@pytest.mark.parametrize("mode", ["centralized", "federated", "experiment"])
+@pytest.mark.parametrize("mode", ["federated", "experiment"])
 def test_future_mode_reports_status(mode, caplog):
     assert main(["--mode", mode]) == 2
     assert f"{mode} is not implemented" in caplog.text

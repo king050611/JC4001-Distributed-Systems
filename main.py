@@ -5,18 +5,21 @@ from dataclasses import replace
 import logging
 from pathlib import Path
 import platform
-import random
 import tempfile
 
-from config import Config, PROJECT_ROOT
+from config import Config, PROJECT_ROOT, initialize_runtime
+
+PROJECT_TITLE = "JC4001 Distributed Systems: Centralized and Federated Learning v2.1"
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="JC4001 Federated Learning on MNIST v2.0")
+    parser = argparse.ArgumentParser(description=PROJECT_TITLE)
     parser.add_argument("--mode", default="check", choices=("check", "centralized", "federated", "experiment"))
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"))
     parser.add_argument("--seed", type=int)
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--epochs", dest="centralized_epochs", type=int)
+    parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--results-dir", type=Path)
     parser.add_argument("--download", action=argparse.BooleanOptionalAction, default=None)
@@ -24,30 +27,20 @@ def parse_args(argv=None):
 
 
 def check(config: Config):
-    import numpy as np
     import torch
 
     from src.dataset import create_dataloader, inspect_dataset, load_mnist, split_train_validation
     from src.model import MNISTMLP
 
-    cuda_available = torch.cuda.is_available()
-    if config.device == "cuda" and not cuda_available:
-        raise ValueError("CUDA requested but unavailable. Use --device cpu or auto.")
-    device = config.device
-    if device == "auto":
-        device = "cuda" if cuda_available else "cpu"
-
-    random.seed(config.seed)
-    np.random.seed(config.seed)
-    torch.manual_seed(config.seed)
+    device = initialize_runtime(config)
 
     data_dir = PROJECT_ROOT / config.data_dir
     results_dir = PROJECT_ROOT / config.results_dir
     data_dir.mkdir(parents=True, exist_ok=True)
-    for directory in ("metrics", "figures", "models"):
+    for directory in ("centralized", "federated", "comparison"):
         (results_dir / directory).mkdir(parents=True, exist_ok=True)
 
-    logging.info("JC4001 Federated Learning on MNIST v2.0")
+    logging.info(PROJECT_TITLE)
     logging.info("Environment PASS | Python %s | PyTorch %s | Device %s",
                  platform.python_version(), torch.__version__, device)
     logging.info("Configuration PASS | %s", config)
@@ -87,7 +80,7 @@ def check(config: Config):
     logging.info("Forward PASS | Parameters %d | Output %s", parameters, list(logits.shape))
     logging.info("CrossEntropyLoss PASS | %.6f", loss.item())
 
-    with tempfile.TemporaryDirectory(prefix="check-", dir=results_dir / "models") as directory:
+    with tempfile.TemporaryDirectory(prefix="check-", dir=results_dir) as directory:
         checkpoint = Path(directory) / "model.pt"
         torch.save(model.state_dict(), checkpoint)
         restored = MNISTMLP()
@@ -101,17 +94,23 @@ def check(config: Config):
 def main(argv=None):
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if args.mode != "check":
+    if args.mode in ("federated", "experiment"):
         logging.error("%s is not implemented in Step 1.", args.mode)
         return 2
 
     overrides = {field: value for field, value in vars(args).items() if field != "mode" and value is not None}
     try:
-        check(replace(Config(), **overrides))
+        config = replace(Config(), **overrides)
+        if args.mode == "centralized":
+            from centralized_learning.centralized import run_centralized
+
+            run_centralized(config)
+        else:
+            check(config)
+            logging.info("Step 1 PASS")
     except (OSError, RuntimeError, ValueError, ImportError) as exc:
-        logging.error("Step 1 FAIL | %s", exc)
+        logging.error("%s FAIL | %s", args.mode, exc)
         return 1
-    logging.info("Step 1 PASS | Training and formal experiments are planned for later steps.")
     return 0
 
 

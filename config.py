@@ -27,6 +27,15 @@ class Config:
     download: bool = True
 
     def __post_init__(self):
+        if type(self.download) is not bool:
+            raise ValueError("download must be a boolean")
+        for name in ("data_dir", "results_dir"):
+            path = getattr(self, name)
+            if not isinstance(path, (str, Path)) or not str(path).strip() or "\x00" in str(path):
+                raise ValueError(f"{name} must be a directory path")
+            directory = PROJECT_ROOT / path
+            if any(parent.is_file() for parent in (directory, *directory.parents)):
+                raise ValueError(f"{name} must point to a directory")
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
             raise ValueError("seed must be an unsigned 32-bit integer")
         if self.device not in ("auto", "cpu", "cuda"):
@@ -50,3 +59,20 @@ class Config:
             raise ValueError("client_fraction must be at most 1")
         if self.target_accuracy > 1:
             raise ValueError("target_accuracy must be at most 1")
+
+
+def initialize_runtime(config: Config) -> str:
+    import random
+
+    import numpy as np
+    import torch
+
+    device = config.device
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA requested but unavailable. Use --device cpu or auto.")
+    random.seed(config.seed)
+    np.random.seed(config.seed)
+    torch.manual_seed(config.seed)
+    return device
