@@ -110,3 +110,42 @@
 - 首次运行六组划分实验时用 `Select-Object -First 3` 截断输出，PowerShell 提前关闭管道导致进程被终止。确认六个目录已写完但日志不完整后，删除这些目录并重新运行，当前保留的是完整日志的版本。
 - 柱状图图例最初覆盖柱形顶部，调整坐标留白后重跑全部六组，划分指标不变。
 
+## 2026-12-17 · V2.4 Client、Server 与单轮训练框架
+
+### 设计与改动
+
+- 新增 `federated_learning/client.py`：`Client` 持有 Client ID、本地 `Subset`、独立 `MNISTMLP` 与设备；`load_global_parameters` 校验名称、形状、dtype 与数值后加载并复核；`train_local(global_state, round_id)` 重建 SGD 优化器与 DataLoader，复用 `train_one_epoch` 训练 `local_epochs` 轮，返回 `ClientResult`（含 `num_samples`、`processed_samples`、逐轮指标与 CPU 参数副本）。`client_seed` 用 SHA-256 从 `seed:client_id:round_id` 派生 DataLoader 种子。
+- 新增 `federated_learning/server.py`：`Server` 以 `config.seed` 重新初始化全局模型；`get_global_parameters` 返回独立 CPU 快照；`begin_round` / `receive_client_result` / `get_round_results` 管理并校验一轮结果（客户端与轮次、样本数、本地轮数、参数结构与非有限值、指标、起始全局参数摘要）；`evaluate_global` 复用 `evaluate`；`load_global_parameters` 只做校验与加载，不含 FedAvg。
+- `src/model.py` 新增 `state_dict_copy`、`validate_state_dict`、`state_dict_digest` 与 `PARAMETER_COUNT`，供客户端与服务端共用；`MNISTMLP` 结构与参数量未变。
+- `main.py` 新增 `--mode federated-check`、`--local-epochs` 与 `federated_check(config)`：串联 Server 初始化、数据划分、10 个客户端本地训练、结果收集与校验，保存 `client_training.csv` 与 `framework_summary.json`；标题改为 v2.4。`federated`、`experiment` 仍返回退出码 2。
+- 汇总口径：每客户端逐轮 loss / accuracy 按实际处理样本数加权；`num_samples` 作为后续 FedAvg 权重，`processed_samples = num_samples × local_epochs`。
+
+### 真实 MNIST 训练框架检查（CPU，种子 42，批次 64，学习率 0.01）
+
+| 实验 | 划分 | 客户端 | 本地轮数 | 完成 | 总样本 | 处理样本 | 本地准确率均值 | 本地损失均值 | 全局参数不变 | 检查 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| F01 | IID | 10 | 1 | 10/10 | 54,000 | 54,000 | 38.83% | 2.1562 | 是 | PASS |
+| F02 | Non-IID | 10 | 1 | 10/10 | 54,000 | 54,000 | 81.75% | 0.7877 | 是 | PASS |
+
+- F01 目录为 `results/federated/framework_checks/run_20261217_175116_iid_clients10_seed42_3azf882a`，训练耗时 6.32 s；F02 目录为 `run_20261217_175128_non-iid_clients10_seed42_7qvy3kox`，耗时 6.37 s。两组初始全局参数摘要都是 `ed7e97332d137e35...`，与集中式基线在相同结构和种子下的初始化一致。
+- 两组都从随机初始化的全局模型（验证准确率 11.58%）出发，只做 1 轮本地训练，未做聚合。本地准确率是客户端在自身数据上的训练集准确率，不代表联邦学习性能。Non-IID 客户端只覆盖 2–3 个数字类别，单轮本地准确率明显更高，这是局部数据偏差的结果。
+- 检查确认：10 个客户端收到同一份全局参数，各自处理 5,400 张图，参数均发生变化，服务端收到 10 份通过校验的结果，全局参数与验证指标前后不变，客户端之间没有参数引用污染。
+
+### 测试与回归
+
+- 新增 `tests/test_federated.py` 39 项（客户端 C01–C15、服务端 S01–S15、集成 I01–I09，部分经参数化合并），覆盖空数据、参数结构 / 形状 / 非有限值 / 重复 / 轮次错位 / 样本数不一致等错误边界，以及 `federated-check` 命令行与记录文件。
+- `python -m pytest -q` 137 项全部通过（原有 98 + 本轮 39），0 失败，0 跳过；`python main.py --mode check --device cpu --no-download` 通过，参数量 199,210。
+- 冻结的集中式实验文件哈希复核未变；V2.3 六组划分结果与相关测试未受影响。
+
+### 问题与说明
+
+- 未发现新的功能性问题。`Server.__init__` 在创建全局模型前用 `config.seed` 设置 torch 随机种子，因此即使调用前其他代码消耗过随机数，初始权重仍与集中式基线一致。
+- 尚未验证：GPU 训练、真实多轮联邦训练（本轮不实现）、客户端随机参与与 `client_fraction`（保留给后续阶段）。
+- 写 `src/model.py` 时出现过一次 Windows 文件替换错误（ReplaceFileW EIO），文件未被改动；重试后写入成功，最终哈希与测试正常。
+
+### 下一阶段接口
+
+- `Server.get_round_results()` 返回 `{client_id: ClientResult}`，`model_state` 为 CPU 独立副本，`num_samples` 为聚合权重。
+- FedAvg 可从 `get_round_results()` 读取全部结果，确认 `len(results) == len(expected)` 后按 `num_samples / sum(num_samples)` 对同名参数加权求和，再通过 `Server.load_global_parameters()` 安装；每轮调用 `begin_round(round_id, expected)`，客户端继续调用 `train_local(get_global_parameters(), round_id)`。多轮收敛分析可复用 `experiments/convergence.py`（`step_label="Round"`）。
+
+
