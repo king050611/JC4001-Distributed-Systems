@@ -204,9 +204,14 @@ def summarize_partitions(dataset, partitions):
     }
 
 
-def _index_digest(indices):
+def index_digest(indices):
+    """按顺序对样本索引序列计算 SHA-256，用于复现与核对数据划分。"""
     payload = ",".join(str(index) for index in indices.tolist())
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+# 兼容旧调用名称。
+_index_digest = index_digest
 
 
 def _label_colors(num_classes):
@@ -266,7 +271,7 @@ def save_partition_artifacts(dataset, partitions, directory, *, partition_type, 
         raise RuntimeError("Partition validation failed: " + "; ".join(validation["errors"]))
     summary = summarize_partitions(dataset, partitions)
     partition_name = PARTITION_NAMES.get(partition_type, str(partition_type))
-    digest = _index_digest(get_original_indices(dataset))
+    digest = index_digest(get_original_indices(dataset))
 
     record = {
         "partition_type": partition_type,

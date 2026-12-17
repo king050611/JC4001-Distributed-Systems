@@ -148,4 +148,63 @@
 - `Server.get_round_results()` 返回 `{client_id: ClientResult}`，`model_state` 为 CPU 独立副本，`num_samples` 为聚合权重。
 - FedAvg 可从 `get_round_results()` 读取全部结果，确认 `len(results) == len(expected)` 后按 `num_samples / sum(num_samples)` 对同名参数加权求和，再通过 `Server.load_global_parameters()` 安装；每轮调用 `begin_round(round_id, expected)`，客户端继续调用 `train_local(get_global_parameters(), round_id)`。多轮收敛分析可复用 `experiments/convergence.py`（`step_label="Round"`）。
 
+## 2026-12-17 · V2.5 FedAvg 与多轮联邦训练
+
+### 版本冻结与接口修复
+
+- 冻结 V2.4：提交 `d488be0`，标签 `v2.4-federated-framework`（V2.1 标签保持不动）。开发前 137 项测试通过、`--mode check` 通过。
+- R01 不完整聚合：`aggregate_round` 要求预期客户端与已收到客户端一致，缺结果时报错；训练控制器在客户端失败时终止本轮（`abort_round`）、保留已完成轮次、写入 `experiment_status=failed` 的摘要并抛出。
+- R02 轮次状态：`Server` 维护 `IDLE / COLLECTING / READY / AGGREGATED`；未聚合时不能开新轮，聚合后拒绝新结果，轮次 ID 必须递增，收集期间禁止 `load_global_parameters`，`abort_round` 显式终止失败轮次。
+- R03 引用隔离：`receive_client_result` 改为返回 `None`，内部保存校验后的独立副本；`get_round_results` 返回副本。
+- R04 指标加权：训练控制器与框架检查的本地训练指标均按 `processed_samples` 加权。
+- R05 业务封装：多轮训练与单轮框架检查从 `main.py` 迁入 `federated_learning/federated.py`，`main.py` 只解析参数和分派模式。
+- R06 随机状态：`Server` 初始化时保存并恢复 torch 全局随机状态，模型仍按 `config.seed` 初始化；客户端 DataLoader 种子机制未变。
+- R07 Epoch 校验：`ClientResult` 增加 `optimizer_steps`；`Server` 校验 `local_epoch` 连续唯一、每轮样本数、准确率范围、损失非负有限、步数、汇总指标与逐轮加权一致、总步数与样本/批大小一致。
+- 其他：`partition.py` 公开 `index_digest`（保留 `_index_digest` 别名）；新增 `aggregation.py`、`federated.py`、`tests/test_aggregation.py`；`test_federated.py` 扩展生命周期、多轮与失败路径测试；`test_core.py` 移除已实现的「federated 未实现」用例，保留 `experiment` 返回 2 的覆盖。
+
+### FedAvg 与多轮机制
+
+- `fedavg` 只用 `num_samples` 加权，按 `client_id` 排序累加后返回独立 CPU 张量。人工算例：1000/3000/6000 样本、参数 0.2/0.5/0.8 → 0.65；等样本、单客户端、多参数、非法输入均有测试。
+- 每轮流程：`begin_round` → 同一全局快照 → 顺序本地训练 → 收齐后 `aggregate_round`（先聚合与校验，再更新全局模型，失败保持原参数）→ 验证集评估。轮内所有客户端从同一 `W_t` 开始。
+- 写入 `history.csv`（13 列）、`client_history.csv`（10 列）、`summary.json`、`model.pt`、`accuracy.png`、`loss.png` 与 `analysis/` 收敛结果；实验失败时保留历史并写 failed 摘要。
+
+### 真实 MNIST 实验
+
+Stage B（OMP/MKL 线程 = 2，CPU，种子 42，10 客户端，1 个本地 epoch）：
+
+| 实验 | 划分 | 轮次 | 最终本地训练准确率 | 最终验证准确率 | 训练耗时 | 目录 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Smoke-IID | IID | 3 | 78.60% | 81.97% | 25.43 s | `run_20261217_181350_iid_clients10_seed42_702smlkj` |
+| Smoke-NonIID | Non-IID | 3 | 93.52% | 58.28% | 27.71 s | `run_20261217_181423_non-iid_clients10_seed42_cajnzftv` |
+
+Smoke Test 不评估测试集（`test_accuracy=null`）。
+
+Stage C 正式实验：
+
+| 实验 | 划分 | 轮次 | 最终本地训练 acc / loss | 最终验证 acc / loss | 测试 acc / loss | 95% 目标 | 训练耗时 | 聚合耗时 |
+| --- | --- | ---: | --- | --- | --- | --- | ---: | ---: |
+| E03 | IID-10 | 30 | 93.18% / 0.2355 | 92.57% / 0.2488 | 93.54% / 0.226770 | 未达到（null） | 280.90 s | 0.39 s |
+| E05 | Non-IID-10 | 30 | 97.04% / 0.0955 | 83.12% / 0.5341 | 83.92% / 0.502101 | 未达到（null） | 277.58 s | 0.38 s |
+
+- 目录：IID `run_20261217_181503_iid_clients10_seed42_lkv5vfs_`；Non-IID `run_20261217_182001_non-iid_clients10_seed42_qxphas6n`。
+- 字段核对：两组均为 30 轮、300 条客户端记录、每轮 54,000 样本 / 850 步，总计 1,620,000 样本、25,500 步、10 个参与客户端；模型 199,210 参数；`model.pt` 回读摘要一致，验证与测试指标可复算；每组 30 轮的起始摘要各不相同，同轮内 10 个客户端起始摘要一致；初始全局摘要 `ed7e9733…` 与集中式基线一致。
+- 收敛分析（复用 `experiments/convergence.py`，`step_label="Round"`）：IID 最佳验证 92.57%（第 30 轮），趋近收敛第 22 轮、确认第 24 轮，平台期 Not Confirmed；Non-IID 最佳 83.12%（第 30 轮），趋近收敛第 28 轮、确认第 30 轮，平台期 Not Confirmed；均未达到 95%。过拟合标记为 False，但本地训练指标来自多个本地模型，已写入分析的 `analysis_limitations`。
+
+### 测试与回归
+
+- 开发前 137 项；完成后 `python -m pytest -q` 185 项通过（core 20、training 8、partition 40、convergence 29、federated 67、aggregation 21），0 失败 0 跳过。
+- `python main.py --mode check --device cpu --no-download` 通过；`federated-check` 仍可运行；集中式冻结文件哈希与 V2.3 划分结果未变。
+
+### 问题与说明
+
+- 开发中一个旧测试仍断言 `federated` 返回 2，跑测试时无意触发了默认参数的真实 30 轮训练（约 280 s，且未设置 OMP/MKL=2）。改为真实行为测试后删除了该测试生成的两个 run 目录，正式实验在 `OMP_NUM_THREADS=2`、`MKL_NUM_THREADS=2` 下重新运行。
+- 正式结果低于集中式：相同样本预算下，每轮只做 1 个本地 epoch、只有 30 次全局聚合，等效全局更新次数远少于集中式的 25,320 次参数更新；Non-IID 的客户端漂移进一步降低全局精度。未调整学习率、轮次或优化器，保留真实结果。
+- 客户端本地准确率（Non-IID 偏高）与全局验证准确率差距明显，不能用本地指标判断联邦性能；平台期判据在 30 轮下的适用性仍需后续实验观察。
+- 未验证：GPU、多随机种子、`client_fraction < 1`、随机客户端抽样、其他本地 epoch 或优化器配置。
+
+### 下一阶段接口
+
+- V2.6 可直接调用 `run_federated(config, smoke_test=False)` 运行 5/10/20 客户端与 IID / Non-IID 的组合，汇总各 `summary.json` 与 `analysis/convergence_summary.json`；统一比较最终验证/测试准确率、达到 95% 的最早轮次与耗时、累计处理样本与 SGD 步数（按实际记录核对）。
+
+
 

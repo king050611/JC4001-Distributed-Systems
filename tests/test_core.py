@@ -122,7 +122,7 @@ def test_main_reports_invalid_config(caplog):
     assert "batch_size" in caplog.text
 
 
-@pytest.mark.parametrize("mode", ["federated", "experiment"])
-def test_future_mode_reports_status(mode, caplog):
-    assert main(["--mode", mode]) == 2
-    assert f"{mode} is not implemented" in caplog.text
+def test_future_mode_reports_status(caplog):
+    # federated 已在 V2.5 实现并由 tests/test_federated.py 的真实运行覆盖，这里只保留 experiment。
+    assert main(["--mode", "experiment"]) == 2
+    assert "experiment is not implemented" in caplog.text

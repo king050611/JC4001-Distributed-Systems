@@ -42,6 +42,7 @@ class ClientResult:
     round_id: int
     num_samples: int
     processed_samples: int
+    optimizer_steps: int
     local_epochs: int
     train_accuracy: float
     train_loss: float
@@ -92,6 +93,7 @@ class Client:
         optimizer = torch.optim.SGD(self.model.parameters(), lr=self.config.learning_rate)
         criterion = nn.CrossEntropyLoss()
         epochs = self.config.local_epochs
+        steps_per_epoch = len(loader)
 
         epoch_metrics = []
         start = perf_counter()
@@ -102,6 +104,7 @@ class Client:
                 "train_loss": metrics["loss"],
                 "train_accuracy": metrics["accuracy"],
                 "processed_samples": metrics["num_samples"],
+                "optimizer_steps": steps_per_epoch,
             })
         elapsed = perf_counter() - start
 
@@ -115,8 +118,8 @@ class Client:
                    for entry in epoch_metrics) / processed
         return ClientResult(
             client_id=self.client_id, round_id=round_id, num_samples=self.num_samples,
-            processed_samples=processed, local_epochs=epochs,
-            train_accuracy=accuracy, train_loss=loss, training_time_seconds=elapsed,
-            model_state=state_dict_copy(self.model), epoch_metrics=epoch_metrics,
-            global_state_sha256=digest,
+            processed_samples=processed, optimizer_steps=steps_per_epoch * epochs,
+            local_epochs=epochs, train_accuracy=accuracy, train_loss=loss,
+            training_time_seconds=elapsed, model_state=state_dict_copy(self.model),
+            epoch_metrics=epoch_metrics, global_state_sha256=digest,
         )

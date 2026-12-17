@@ -1,8 +1,8 @@
 # JC4001 Distributed Systems
 
-**Distributed Systems: Centralized and Federated Learning**（V2.4）
+**Distributed Systems: Centralized and Federated Learning**（V2.5）
 
-项目在单机上以集中式学习为基线，后续将研究客户端数量和数据分布对联邦学习的影响。当前版本支持环境检查、完整的 MNIST 集中式训练、IID 与 Shard-based Non-IID 客户端数据划分、集中式训练历史的收敛分析，以及 Client / Server 单轮本地训练框架检查；V2.1 集中式基线已冻结。
+项目在单机上以集中式学习为基线，后续将研究客户端数量和数据分布对联邦学习的影响。当前版本支持环境检查、完整的 MNIST 集中式训练、IID 与 Shard-based Non-IID 客户端数据划分、集中式训练历史的收敛分析、Client / Server 单轮框架检查，以及 FedAvg 多轮联邦学习训练；V2.1 集中式基线已冻结。
 
 ## 安装
 
@@ -112,6 +112,48 @@ Client 与 Server 已经能完成一轮独立本地训练，但还没有参数�
 
 `--local-epochs` 默认为 1，其余参数与 `partition` 模式共用。每次检查在 `results/federated/framework_checks/run_<时间>_<类型>_clients<数量>_seed<种子>_<后缀>/` 保存 `client_training.csv`（每个客户端一行本地指标与参数是否变化）和 `framework_summary.json`（客户端数量、样本数、全局参数是否不变、结果是否全部通过校验）。检查不执行 FedAvg，不保存客户端权重，也不会把本地训练准确率当作联邦学习结果。下一阶段的 FedAvg 从 `Server.get_round_results()` 取结果，以 `num_samples` 为权重对 `model_state` 加权求和，再交给 `Server.load_global_parameters()`。
 
+## 完整联邦学习训练（V2.5）
+
+`--mode federated` 执行完整的多轮联邦学习：每轮 Server 导出同一份全局参数快照，全部客户端顺序执行本地训练（逻辑上同步），Server 收齐并校验全部结果后执行 FedAvg，再评估聚合后的全局模型。任一客户端失败会终止本轮、保留已完成轮次的记录，并把摘要标记为 failed。
+
+### 运行机制
+
+| 阶段 | 说明 |
+| --- | --- |
+| 全局初始化 | `Server` 按相同结构和种子重新初始化 `MNISTMLP`，与集中式基线初始权重一致，不使用训练好的 `model.pt` |
+| 参数分发 | `Server.get_global_parameters()` 返回 CPU 独立副本，本轮所有客户端共用同一份 |
+| 本地训练 | `Client.train_local(global_state, round_id)` 重新加载全局参数、重建 SGD 优化器与 DataLoader，执行 `local_epochs` 轮 |
+| 结果收集 | `Server.receive_client_result()` 校验客户端、轮次、样本数、本地轮数、逐轮指标、参数结构与起始参数摘要，状态由 COLLECTING 变为 READY |
+| FedAvg | `Server.aggregate_round()` 调用 `aggregation.fedavg()`，按 `num_samples` 加权后加载新参数，状态变为 AGGREGATED |
+| 全局评估 | 每轮结束后用统一验证集评估聚合后的全局模型；正式实验全部轮次结束后再评估一次独立测试集 |
+
+轮次状态为 `IDLE → COLLECTING → READY → AGGREGATED`：未聚合时不能开新轮、不能替换全局参数，同一轮只能聚合一次，失败时可用 `abort_round` 显式终止。
+
+### FedAvg 与指标口径
+
+FedAvg 对每个参数执行 `Σ (n_k / Σn) · w_k`，`n_k = ClientResult.num_samples`；`processed_samples = num_samples × local_epochs` 只统计训练量，不参与聚合。每轮的 `train_accuracy` 与 `train_loss` 按各客户端 `processed_samples` 加权，`validation_accuracy` 与 `validation_loss` 来自聚合后的全局模型，二者不是同一模型状态的指标。
+
+`local_epochs` 是客户端收到一次全局参数后的本地训练轮数，`communication_rounds` 是全局模型的聚合次数。默认 10 客户端、5,400 张/客户端、批大小 64、1 个本地 epoch：每客户端 85 次 SGD 更新，每轮 850 次，30 轮共 25,500 次，累计处理 1,620,000 个样本。
+
+### 命令
+
+```powershell
+# 正式实验（30 轮）
+.\.venv\Scripts\python.exe main.py --mode federated --partition-type iid --num-clients 10 --local-epochs 1 --communication-rounds 30 --device cpu --seed 42 --no-download
+.\.venv\Scripts\python.exe main.py --mode federated --partition-type non-iid --num-clients 10 --shards-per-client 2 --local-epochs 1 --communication-rounds 30 --device cpu --seed 42 --no-download
+
+# 快速验证（3 轮，不评估测试集）
+.\.venv\Scripts\python.exe main.py --mode federated --partition-type iid --num-clients 10 --local-epochs 1 --communication-rounds 3 --device cpu --seed 42 --smoke-test --no-download
+```
+
+`--communication-rounds` 映射到 `Config.communication_rounds`；`--smoke-test` 只控制是否评估独立测试集以及摘要中的实验类型，不根据轮数推断。当前版本只支持 `client_fraction = 1.0`，其他取值会明确报错。
+
+### 实验结果与收敛分析
+
+每次运行写入 `results/federated/run_<时间>_<划分>_clients<数量>_seed<种子>_<后缀>/`：`history.csv`（每轮指标）、`client_history.csv`（每客户端每轮摘要）、`summary.json`、`model.pt`、`accuracy.png`、`loss.png`，以及 `analysis/` 下的收敛摘要与两张收敛图。收敛分析直接复用 `experiments/convergence.py`，以 `round` / `round_time_seconds` 读取历史并设置 `step_label="Round"`；平台期与趋近收敛阈值与集中式相同，但本地训练指标来自多个本地模型，不能按传统泛化差距解释。
+
+本轮正式结果：IID-10 最终验证 92.57%、测试 93.54%，Non-IID-10 最终验证 83.12%、测试 83.92%；两组都未达到 95% 目标，平台期均未确认。详细记录见 [report/DEVELOPMENT_LOG.md](report/DEVELOPMENT_LOG.md)。
+
 ## 目录与后续阶段
 
 | 路径 | 用途 |
@@ -121,17 +163,20 @@ Client 与 Server 已经能完成一轮独立本地训练，但还没有参数�
 | `centralized_learning/centralized.py` | 集中式训练、最终测试、权重校验与实验记录 |
 | `federated_learning/partition.py` | IID / Non-IID 数据划分、完整性校验、分布统计与可视化 |
 | `federated_learning/client.py` | 客户端：独立模型、全局参数加载、本地 SGD 训练与结果导出 |
-| `federated_learning/server.py` | 服务端：全局模型、参数分发、轮次结果校验与全局评估 |
-| `federated_learning/` | 联邦学习流程，后续加入 FedAvg 聚合与通信轮次 |
+| `federated_learning/server.py` | 服务端：全局模型、轮次状态、结果校验、FedAvg 聚合入口与全局评估 |
+| `federated_learning/aggregation.py` | FedAvg：仅按 `num_samples` 做样本加权参数聚合 |
+| `federated_learning/federated.py` | 联邦学习业务入口：多轮训练、失败处理、实验记录与框架检查 |
+| `federated_learning/` | 联邦学习流程，V2.6 在其上做多实验对比 |
 | `src/dataset.py` | MNIST 预处理、拆分、统计和 DataLoader |
 | `src/model.py` | 199,210 参数的 MNIST 2NN |
 | `src/trainer.py` | 公共单轮训练和评估 |
 | `tests/test_core.py`、`tests/test_training.py` | 基础检查、指标、训练入口和实验产物测试 |
 | `tests/test_partition.py`、`tests/test_convergence.py` | 数据划分完整性与统计测试、收敛分析测试 |
-| `tests/test_federated.py` | Client、Server 与单轮集成测试 |
+| `tests/test_federated.py`、`tests/test_aggregation.py` | Client、Server 生命周期、多轮训练与 FedAvg 测试 |
 | `experiments/convergence.py` | 读取训练历史，计算目标达成、趋近收敛、平台期与过拟合指标 |
 | `experiments/` | 后续统一实验脚本目录 |
 | `results/centralized/`、`results/federated/` | 分别存放集中式训练结果与联邦数据划分结果 |
+| `results/federated/run_*/` | 联邦训练结果：历史、摘要、模型、图表与收敛分析 |
 | `results/federated/framework_checks/` | 单轮训练框架检查的 CSV 与 JSON 记录 |
 | `results/analysis/` | 收敛分析等派生结果，不写入冻结实验目录 |
 | `results/comparison/` | 后续集中式与联邦对比结果 |
@@ -144,8 +189,8 @@ Client 与 Server 已经能完成一轮独立本地训练，但还没有参数�
 | V2.1 | 共享训练与评估、集中式基线（已实现） | `python main.py --mode centralized` |
 | V2.3 | 基线冻结、收敛分析与 IID / Non-IID 客户端数据划分（已实现） | `python main.py --mode partition` |
 | V2.4 | Client 与 Server、单轮训练框架检查（已实现） | `python main.py --mode federated-check` |
-| V2.5 | FedAvg 聚合与多轮通信 | `python main.py --mode federated` |
+| V2.5 | FedAvg 聚合、多轮通信与正式联邦训练（已实现） | `python main.py --mode federated` |
 | V2.6 | 自动化实验与性能对比 | `python main.py --mode experiment` |
 | V2.7 | 图表、文档及最终验收 | 实验与报告目录 |
 
-预留的 `federated` 和 `experiment` 模式提示尚未实现并返回退出码 2；`federated-check` 只验证单轮框架，不等同于联邦训练。
+`experiment` 模式尚未实现并返回退出码 2（计划在 V2.6 接入）；`federated-check` 只验证单轮框架，不等同于联邦训练。

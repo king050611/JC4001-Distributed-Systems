@@ -9,15 +9,20 @@ import tempfile
 
 import pytest
 import torch
+from torch import nn
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from config import Config, PROJECT_ROOT, initialize_runtime
+from federated_learning import server as server_module
+from federated_learning.aggregation import fedavg
 from federated_learning.client import Client, ClientResult, client_seed
+from federated_learning.federated import run_federated, run_framework_check
 from federated_learning.partition import partition_dataset
-from federated_learning.server import Server
+from federated_learning.server import AGGREGATED, COLLECTING, IDLE, READY, Server
 from main import main, parse_args
 from src.dataset import split_train_validation
 from src.model import MNISTMLP, state_dict_copy, state_dict_digest
+from src.trainer import evaluate
 
 
 class SmallMNIST(Dataset):
@@ -148,6 +153,8 @@ def test_local_epochs_and_processed_samples(dataset):
     assert [entry["local_epoch"] for entry in result.epoch_metrics] == [1, 2, 3]
     assert result.num_samples == 60 and result.processed_samples == 180
     assert all(entry["processed_samples"] == 60 for entry in result.epoch_metrics)
+    assert result.optimizer_steps == 3 * 4
+    assert all(entry["optimizer_steps"] == 4 for entry in result.epoch_metrics)
     # 多轮指标按实际处理样本数加权，这里每轮样本数相同，等价于逐轮均值。
     assert result.train_accuracy == pytest.approx(
         sum(entry["train_accuracy"] for entry in result.epoch_metrics) / 3)
@@ -271,8 +278,7 @@ def test_server_loads_validated_global_parameters():
 def test_server_collects_valid_results(dataset):
     config = small_config()
     server, results = make_round(dataset, config)
-    stored = server.receive_client_result(results[0])
-    assert stored.client_id == 0 and stored.model_state is not results[0].model_state
+    assert server.receive_client_result(results[0]) is None
     server.receive_client_result(results[1])
     collected = server.get_round_results()
     assert set(collected) == {0, 1}
@@ -363,6 +369,10 @@ def test_new_round_does_not_mix_previous_results(dataset):
     config = small_config()
     server, results = make_round(dataset, config)
     server.receive_client_result(results[0])
+    # 上一轮未完成（仍在收集/待聚合）时不允许直接开启新轮次。
+    with pytest.raises(RuntimeError, match="still open"):
+        server.begin_round(2, {0: 30, 1: 30})
+    server.abort_round("test abort")
     server.begin_round(2, {0: 30, 1: 30})
     assert server.get_round_results() == {}
     with pytest.raises(ValueError, match="round_id"):
@@ -446,7 +456,7 @@ def test_training_one_client_leaves_other_clients_unchanged(dataset):
 def test_federated_check_cli_writes_artifacts(monkeypatch):
     small = SmallMNIST(60)
     test_split = SmallMNIST(20)
-    monkeypatch.setattr("src.dataset.load_mnist", lambda root, download: (small, test_split))
+    monkeypatch.setattr("federated_learning.federated.load_mnist", lambda root, download: (small, test_split))
     cache = PROJECT_ROOT / ".pytest_cache"
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as temporary:
@@ -493,11 +503,491 @@ def test_federated_check_cli_rejects_invalid_local_epochs(caplog):
     assert "local_epochs" in caplog.text
 
 
-def test_existing_modes_and_defaults_are_preserved(caplog):
+def test_existing_modes_and_defaults_are_preserved():
     args = parse_args([])
-    assert args.mode == "check" and args.local_epochs is None
-    assert main(["--mode", "federated"]) == 2
-    assert "federated is not implemented" in caplog.text
+    assert args.mode == "check" and args.local_epochs is None and args.communication_rounds is None
     config = Config()
     assert (config.num_clients, config.local_epochs, config.partition_type,
             config.shards_per_client, config.seed) == (10, 1, "iid", 2, 42)
+    assert (config.communication_rounds, config.client_fraction) == (30, 1.0)
+
+def small_test_environment(monkeypatch, samples=60, test_samples=20):
+    small = SmallMNIST(samples)
+    test_split = SmallMNIST(test_samples)
+    monkeypatch.setattr("federated_learning.federated.load_mnist", lambda root, download: (small, test_split))
+    return small, test_split
+
+
+def run_directory(temporary):
+    directories = [path for path in (Path(temporary) / "federated").iterdir() if path.is_dir()]
+    assert len(directories) == 1
+    return directories[0]
+
+
+def read_csv_rows(path):
+    with path.open(newline="", encoding="utf-8") as file:
+        return list(csv.DictReader(file))
+
+
+def run_small_federated(monkeypatch, temporary, *, partition_type="iid", rounds=3, smoke=True,
+                        samples=60, local_epochs=1):
+    small_test_environment(monkeypatch, samples=samples)
+    config = small_config(partition_type=partition_type, local_epochs=local_epochs, seed=7,
+                          communication_rounds=rounds, results_dir=Path(temporary))
+    return run_federated(config, smoke_test=smoke)
+
+
+def test_server_aggregates_complete_round_and_updates_global(dataset):
+    config = small_config()
+    server, results = make_round(dataset, config)
+    before = server.get_global_parameters()
+    for result in results.values():
+        server.receive_client_result(result)
+    assert server.state == READY
+    info = server.aggregate_round()
+    assert server.state == AGGREGATED
+    assert info["round_id"] == 1
+    assert info["participating_clients"] == [0, 1]
+    assert info["total_samples"] == 60
+    assert info["weights"] == {0: pytest.approx(0.5), 1: pytest.approx(0.5)}
+    after = server.get_global_parameters()
+    assert info["previous_global_state_sha256"] == state_dict_digest(before)
+    assert info["final_global_state_sha256"] == state_dict_digest(after)
+    assert any(not torch.equal(before[name], after[name]) for name in before)
+    expected = fedavg([results[0], results[1]])
+    assert all(torch.equal(after[name], expected[name]) for name in expected)
+
+
+def test_server_refuses_incomplete_round_aggregation(dataset):
+    config = small_config()
+    server, results = make_round(dataset, config)
+    before = server.get_global_parameters()
+    server.receive_client_result(results[0])
+    assert server.state == COLLECTING
+    with pytest.raises(RuntimeError, match="missing results from clients"):
+        server.aggregate_round()
+    assert server.state == COLLECTING
+    after = server.get_global_parameters()
+    assert all(torch.equal(before[name], after[name]) for name in before)
+
+
+def test_server_aggregates_only_once(dataset):
+    config = small_config()
+    server, results = make_round(dataset, config)
+    for result in results.values():
+        server.receive_client_result(result)
+    server.aggregate_round()
+    with pytest.raises(RuntimeError, match="already been aggregated"):
+        server.aggregate_round()
+
+
+def test_server_blocks_new_round_until_aggregated(dataset):
+    config = small_config()
+    server, results = make_round(dataset, config)
+    with pytest.raises(RuntimeError, match="still open"):
+        server.begin_round(2, {0: 30, 1: 30})
+    for result in results.values():
+        server.receive_client_result(result)
+    assert server.state == READY
+    with pytest.raises(RuntimeError, match="still open"):
+        server.begin_round(2, {0: 30, 1: 30})
+    server.aggregate_round()
+    server.begin_round(2, {0: 30, 1: 30})
+    assert (server.round_id, server.state) == (2, COLLECTING)
+
+
+def test_server_rejects_round_id_regression(dataset):
+    config = small_config()
+    server, results = make_round(dataset, config)
+    for result in results.values():
+        server.receive_client_result(result)
+    server.aggregate_round()
+    with pytest.raises(ValueError, match="must be greater"):
+        server.begin_round(1, {0: 30, 1: 30})
+    with pytest.raises(ValueError, match="must be greater"):
+        server.begin_round(0, {0: 30, 1: 30})
+    with pytest.raises(ValueError, match="round_id"):
+        server.begin_round("2", {0: 30, 1: 30})
+
+
+def test_server_blocks_global_replacement_and_closes_after_aggregation(dataset):
+    config = small_config()
+    server, results = make_round(dataset, config)
+    state = server.get_global_parameters()
+    with pytest.raises(RuntimeError, match="collecting results"):
+        server.load_global_parameters(state)
+    server.receive_client_result(results[0])
+    with pytest.raises(RuntimeError, match="collecting results"):
+        server.load_global_parameters(state)
+    server.receive_client_result(results[1])
+    server.aggregate_round()
+    with pytest.raises(ValueError, match="already aggregated"):
+        server.receive_client_result(results[1])
+    # 聚合结束后可以显式安装新的全局参数。
+    server.load_global_parameters(state)
+
+
+def test_server_abort_round_releases_state(dataset):
+    config = small_config()
+    server, results = make_round(dataset, config)
+    server.receive_client_result(results[0])
+    info = server.abort_round("test abort")
+    assert info == {"round_id": 1, "reason": "test abort", "state": IDLE}
+    assert (server.state, server.round_id) == (IDLE, None)
+    with pytest.raises(ValueError, match="no active round"):
+        server.get_round_results()
+    with pytest.raises(ValueError, match="no active round"):
+        server.receive_client_result(results[1])
+    server.begin_round(2, {0: 30, 1: 30})
+    assert server.state == COLLECTING
+
+
+def test_aggregation_failure_leaves_global_model_unchanged(dataset, monkeypatch):
+    config = small_config()
+    server, results = make_round(dataset, config)
+    for result in results.values():
+        server.receive_client_result(result)
+    before = server.get_global_parameters()
+
+    def boom(client_results):
+        raise RuntimeError("aggregation boom")
+
+    monkeypatch.setattr(server_module, "fedavg", boom)
+    with pytest.raises(RuntimeError, match="aggregation boom"):
+        server.aggregate_round()
+    assert server.state == READY
+    after = server.get_global_parameters()
+    assert all(torch.equal(before[name], after[name]) for name in before)
+    monkeypatch.setattr(server_module, "fedavg", fedavg)
+    assert server.aggregate_round()["state"] == AGGREGATED
+
+
+def test_received_results_are_isolated_from_caller_mutation(dataset):
+    config = small_config()
+    server, results = make_round(dataset, config)
+    original = {name: value.clone() for name, value in results[0].model_state.items()}
+    server.receive_client_result(results[0])
+    with torch.no_grad():
+        results[0].model_state["layers.1.weight"].add_(1.0)
+    stored = server.get_round_results()[0]
+    assert all(torch.equal(stored.model_state[name], original[name]) for name in original)
+    with torch.no_grad():
+        stored.model_state["layers.1.weight"].add_(2.0)
+    again = server.get_round_results()[0]
+    assert all(torch.equal(again.model_state[name], original[name]) for name in original)
+
+
+def test_server_rng_state_is_preserved():
+    config = small_config(seed=123)
+    state_before = torch.get_rng_state().clone()
+    server = Server(config, "cpu")
+    assert torch.equal(torch.get_rng_state(), state_before)
+    torch.manual_seed(config.seed)
+    expected = MNISTMLP()
+    assert all(torch.equal(expected.state_dict()[name], value)
+               for name, value in server.get_global_parameters().items())
+
+
+def _swap_epochs(result):
+    metrics = [dict(entry) for entry in result.epoch_metrics]
+    metrics[0]["local_epoch"], metrics[1]["local_epoch"] = 2, 1
+    return replace(result, epoch_metrics=metrics)
+
+
+def _wrong_epoch_samples(result):
+    metrics = [dict(entry) for entry in result.epoch_metrics]
+    metrics[0]["processed_samples"] -= 1
+    return replace(result, epoch_metrics=metrics)
+
+
+def _bad_epoch_accuracy(result):
+    metrics = [dict(entry) for entry in result.epoch_metrics]
+    metrics[0]["train_accuracy"] = 1.2
+    return replace(result, epoch_metrics=metrics)
+
+
+def _bad_epoch_loss(result):
+    metrics = [dict(entry) for entry in result.epoch_metrics]
+    metrics[0]["train_loss"] = -0.1
+    return replace(result, epoch_metrics=metrics)
+
+
+def _bad_epoch_steps(result):
+    metrics = [dict(entry) for entry in result.epoch_metrics]
+    metrics[0]["optimizer_steps"] += 1
+    return replace(result, epoch_metrics=metrics)
+
+
+def _bad_total_steps(result):
+    return replace(result, optimizer_steps=result.optimizer_steps + 1)
+
+
+def _bad_aggregate_accuracy(result):
+    return replace(result, train_accuracy=min(1.0, result.train_accuracy + 0.01))
+
+
+def _bad_aggregate_loss(result):
+    return replace(result, train_loss=result.train_loss + 0.5)
+
+
+@pytest.mark.parametrize(("mutator", "message"), [
+    (_swap_epochs, "numbered 1..2"),
+    (_wrong_epoch_samples, "unexpected number of samples"),
+    (_bad_epoch_accuracy, "invalid train_accuracy"),
+    (_bad_epoch_loss, "invalid train_loss"),
+    (_bad_epoch_steps, "invalid optimizer_steps"),
+    (_bad_total_steps, "reported invalid optimizer_steps"),
+    (_bad_aggregate_accuracy, "train_accuracy does not match epoch metrics"),
+    (_bad_aggregate_loss, "train_loss does not match epoch metrics"),
+])
+def test_epoch_metric_validation(dataset, mutator, message):
+    config = small_config(local_epochs=2)
+    server, results = make_round(dataset, config)
+    with pytest.raises(ValueError, match=message):
+        server.receive_client_result(mutator(results[0]))
+
+
+@pytest.mark.parametrize("partition_type", ["iid", "non-iid"])
+def test_federated_multi_round_run(partition_type, monkeypatch):
+    cache = PROJECT_ROOT / ".pytest_cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as temporary:
+        summary = run_small_federated(monkeypatch, temporary, partition_type=partition_type)
+        directory = run_directory(temporary)
+        assert summary["experiment_name"] == "Federated Learning Smoke Test"
+        assert summary["experiment_status"] == "completed"
+        assert summary["experiment_type"] == "smoke_test"
+        assert summary["partition_type"] == partition_type
+        assert summary["completed_rounds"] == 3 == summary["communication_rounds"]
+        assert summary["num_clients"] == 2 and summary["local_epochs"] == 1
+        assert summary["train_samples"] == 54 and summary["test_samples"] == 20
+        assert summary["total_processed_samples"] == 54 * 3
+        assert summary["total_optimizer_steps"] == 2 * 2 * 3
+        assert summary["test_accuracy"] is None and summary["test_loss"] is None
+        assert summary["model_path"] == "model.pt"
+        assert summary["initial_global_state_sha256"] != summary["final_global_state_sha256"]
+        assert summary["device"] == "cpu" and summary["model_parameters"] == 199_210
+
+        history = read_csv_rows(directory / "history.csv")
+        assert [int(row["round"]) for row in history] == [1, 2, 3]
+        assert list(history[0]) == ["round", "participating_clients", "train_samples",
+                                    "processed_samples", "optimizer_steps", "train_accuracy",
+                                    "train_loss", "validation_accuracy", "validation_loss",
+                                    "local_training_time_seconds", "aggregation_time_seconds",
+                                    "validation_time_seconds", "round_time_seconds"]
+        for row in history:
+            assert int(row["participating_clients"]) == 2
+            assert int(row["train_samples"]) == 54 and int(row["processed_samples"]) == 54
+            assert int(row["optimizer_steps"]) == 4
+            assert 0 <= float(row["train_accuracy"]) <= 1
+            assert 0 <= float(row["validation_accuracy"]) <= 1
+            assert float(row["round_time_seconds"]) >= float(row["local_training_time_seconds"])
+        assert float(history[-1]["validation_accuracy"]) == pytest.approx(summary["final_validation_accuracy"])
+        assert float(history[-1]["train_accuracy"]) == pytest.approx(summary["final_train_accuracy"])
+
+        client_history = read_csv_rows(directory / "client_history.csv")
+        assert len(client_history) == 3 * 2
+        assert list(client_history[0]) == ["round", "client_id", "num_samples", "processed_samples",
+                                           "local_epochs", "train_accuracy", "train_loss",
+                                           "training_time_seconds", "initial_global_state_sha256",
+                                           "optimizer_steps"]
+        for row in client_history:
+            samples = int(row["num_samples"])
+            assert samples in (26, 27, 28)
+            assert int(row["processed_samples"]) == samples
+            assert int(row["optimizer_steps"]) == 2 and int(row["local_epochs"]) == 1
+        assert sum(int(row["num_samples"]) for row in client_history
+                   if row["round"] == "1") == 54
+        for round_id in ("1", "2", "3"):
+            digests = {row["initial_global_state_sha256"] for row in client_history
+                       if row["round"] == round_id}
+            assert len(digests) == 1
+        round_one_digest, = {row["initial_global_state_sha256"] for row in client_history
+                             if row["round"] == "1"}
+        assert round_one_digest == summary["initial_global_state_sha256"]
+        round_digests = {row["initial_global_state_sha256"] for row in client_history}
+        assert len(round_digests) == 3  # 每轮继承上一轮聚合结果，起始摘要各不相同
+
+        loaded = torch.load(directory / "model.pt", map_location="cpu", weights_only=True)
+        assert state_dict_digest(loaded) == summary["final_global_state_sha256"]
+        for name in ("accuracy.png", "loss.png"):
+            assert (directory / name).read_bytes().startswith(b"\x89PNG")
+        analysis = json.loads((directory / "analysis" / "convergence_summary.json").read_text(encoding="utf-8"))
+        assert analysis["step_label"] == "Round"
+        assert analysis["total_steps"] == 3 == analysis["total_epochs"]
+        assert analysis["source_run_id"] == summary["run_id"]
+        for name in ("convergence_accuracy.png", "convergence_loss.png"):
+            assert (directory / "analysis" / name).read_bytes().startswith(b"\x89PNG")
+
+
+def test_formal_run_evaluates_test_split(monkeypatch):
+    cache = PROJECT_ROOT / ".pytest_cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as temporary:
+        small_test_environment(monkeypatch)
+        config = small_config(seed=7, communication_rounds=2, results_dir=Path(temporary))
+        summary = run_federated(config, smoke_test=False)
+        directory = run_directory(temporary)
+        assert summary["experiment_type"] == "formal" and summary["smoke_test"] is False
+        assert 0 <= summary["test_accuracy"] <= 1 and math.isfinite(summary["test_loss"])
+        assert summary["test_accuracy"] is not None and summary["test_loss"] is not None
+
+        base = SmallMNIST(60)
+        train, validation = split_train_validation(base, 0.1, 7)
+        loaded = torch.load(directory / "model.pt", map_location="cpu", weights_only=True)
+        model = MNISTMLP()
+        model.load_state_dict(loaded)
+        validation_metrics = evaluate(model, DataLoader(validation, batch_size=16),
+                                      nn.CrossEntropyLoss(), "cpu")
+        test_metrics = evaluate(model, DataLoader(SmallMNIST(20), batch_size=16),
+                                nn.CrossEntropyLoss(), "cpu")
+        history = read_csv_rows(directory / "history.csv")
+        assert validation_metrics["accuracy"] == pytest.approx(float(history[-1]["validation_accuracy"]))
+        assert validation_metrics["loss"] == pytest.approx(float(history[-1]["validation_loss"]))
+        assert test_metrics["accuracy"] == pytest.approx(summary["test_accuracy"])
+        assert test_metrics["loss"] == pytest.approx(summary["test_loss"])
+
+
+def test_local_metrics_are_weighted_by_processed_samples(monkeypatch):
+    cache = PROJECT_ROOT / ".pytest_cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as temporary:
+        # 61 张图 → 验证 6 张、训练 55 张；IID 两客户端分别为 28 与 27 张。
+        summary = run_small_federated(monkeypatch, temporary, samples=61, rounds=2)
+        directory = run_directory(temporary)
+        history = read_csv_rows(directory / "history.csv")
+        client_history = read_csv_rows(directory / "client_history.csv")
+        assert summary["total_processed_samples"] == 55 * 2
+        for row in history:
+            clients = [entry for entry in client_history if entry["round"] == row["round"]]
+            assert len(clients) == 2
+            total = sum(int(entry["processed_samples"]) for entry in clients)
+            weighted_accuracy = sum(float(entry["train_accuracy"]) * int(entry["processed_samples"])
+                                    for entry in clients) / total
+            weighted_loss = sum(float(entry["train_loss"]) * int(entry["processed_samples"])
+                                for entry in clients) / total
+            assert sum(int(entry["num_samples"]) for entry in clients) == int(row["train_samples"]) == 55
+            assert float(row["train_accuracy"]) == pytest.approx(weighted_accuracy)
+            assert float(row["train_loss"]) == pytest.approx(weighted_loss)
+        assert {entry["num_samples"] for entry in client_history} == {"28", "27"}
+
+
+def test_rounds_share_initial_global_parameters_and_inherit_aggregation():
+    config = small_config(seed=11, communication_rounds=2)
+    base = SmallMNIST(60)
+    train, _ = split_train_validation(base, 0.1, 11)
+    partitions = partition_dataset(train, 2, "iid", 11, 2)
+    server = Server(config, "cpu")
+    initial = server.get_global_parameters()
+    initial_digest = state_dict_digest(initial)
+    expected = {client_id: len(subset) for client_id, subset in partitions.items()}
+    clients = {client_id: Client(client_id, subset, config, "cpu")
+               for client_id, subset in partitions.items()}
+    first_indices = {client_id: list(client.dataset.indices)
+                     for client_id, client in clients.items()}
+
+    server.begin_round(1, expected)
+    results = {client_id: client.train_local(initial, 1) for client_id, client in clients.items()}
+    assert all(result.global_state_sha256 == initial_digest for result in results.values())
+    for result in results.values():
+        server.receive_client_result(result)
+    aggregation = server.aggregate_round()
+    after_first = server.get_global_parameters()
+    assert state_dict_digest(after_first) == aggregation["final_global_state_sha256"]
+    assert aggregation["final_global_state_sha256"] != initial_digest
+
+    server.begin_round(2, expected)
+    second_global = server.get_global_parameters()
+    assert state_dict_digest(second_global) == aggregation["final_global_state_sha256"]
+    second = {client_id: client.train_local(second_global, 2)
+              for client_id, client in clients.items()}
+    assert all(result.global_state_sha256 == aggregation["final_global_state_sha256"]
+               for result in second.values())
+
+    # 客户端数据子集跨轮次不变，且仍是同一个 Subset 对象。
+    assert first_indices == {client_id: list(client.dataset.indices)
+                             for client_id, client in clients.items()}
+    for client_id, subset in partitions.items():
+        assert clients[client_id].dataset is subset
+
+
+def test_client_failure_aborts_round_and_marks_experiment_failed(monkeypatch):
+    cache = PROJECT_ROOT / ".pytest_cache"
+    cache.mkdir(exist_ok=True)
+    small_test_environment(monkeypatch)
+    original = Client.train_local
+
+    def failing(self, global_state, round_id):
+        if round_id == 2 and self.client_id == 1:
+            raise RuntimeError("simulated client failure")
+        return original(self, global_state, round_id)
+
+    monkeypatch.setattr(Client, "train_local", failing)
+    with tempfile.TemporaryDirectory(dir=cache) as temporary:
+        config = small_config(seed=7, communication_rounds=3, results_dir=Path(temporary))
+        with pytest.raises(RuntimeError, match="client 1 failed in round 2"):
+            run_federated(config, smoke_test=True)
+        directory = run_directory(temporary)
+        summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+        assert summary["experiment_status"] == "failed"
+        assert summary["completed_rounds"] == 1
+        assert "client 1 failed in round 2" in summary["error"]
+        assert summary["model_path"] is None
+        assert not (directory / "model.pt").exists()
+        history = read_csv_rows(directory / "history.csv")
+        assert [int(row["round"]) for row in history] == [1]
+        assert summary["target_reached_round"] in (None, 1)
+
+
+def test_federated_cli_maps_arguments(monkeypatch):
+    small_test_environment(monkeypatch)
+    cache = PROJECT_ROOT / ".pytest_cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as temporary:
+        args = ["--mode", "federated", "--partition-type", "non-iid", "--num-clients", "2",
+                "--shards-per-client", "2", "--local-epochs", "2", "--communication-rounds", "2",
+                "--seed", "7", "--batch-size", "16", "--learning-rate", "0.02", "--device", "cpu",
+                "--results-dir", temporary, "--smoke-test", "--no-download"]
+        assert main(args) == 0
+        directory = run_directory(temporary)
+        assert re.match(r"run_\d{8}_\d{6}_non-iid_clients2_seed7_", directory.name)
+        summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+        assert (summary["partition_type"], summary["num_clients"], summary["local_epochs"],
+                summary["communication_rounds"], summary["seed"]) == ("non-iid", 2, 2, 2, 7)
+        assert summary["batch_size"] == 16 and summary["learning_rate"] == 0.02
+        assert summary["experiment_type"] == "smoke_test" and summary["smoke_test"] is True
+        assert summary["total_processed_samples"] == 54 * 2 * 2
+        assert summary["total_optimizer_steps"] == 2 * 2 * 2 * 2
+        assert summary["test_accuracy"] is None
+        assert summary["experiment_status"] == "completed"
+
+
+def test_smoke_flag_is_not_required_for_formal_runs(monkeypatch):
+    small_test_environment(monkeypatch)
+    cache = PROJECT_ROOT / ".pytest_cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as temporary:
+        config = small_config(seed=7, communication_rounds=1, results_dir=Path(temporary))
+        summary = run_federated(config)
+        assert summary["experiment_type"] == "formal"
+        assert summary["test_accuracy"] is not None
+
+
+def test_unsupported_client_fraction_is_rejected():
+    cache = PROJECT_ROOT / ".pytest_cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as temporary:
+        config = small_config(client_fraction=0.5, results_dir=Path(temporary))
+        with pytest.raises(ValueError, match="client_fraction"):
+            run_federated(config, smoke_test=True)
+        with pytest.raises(ValueError, match="client_fraction"):
+            run_framework_check(config)
+
+
+def test_federated_cli_defaults_and_remaining_future_mode(caplog):
+    args = parse_args(["--mode", "federated", "--communication-rounds", "3", "--smoke-test"])
+    assert (args.mode, args.communication_rounds, args.smoke_test) == ("federated", 3, True)
+    defaults = parse_args(["--mode", "federated"])
+    assert defaults.communication_rounds is None and defaults.smoke_test is False
+    assert main(["--mode", "experiment"]) == 2
+    assert "experiment is not implemented" in caplog.text
