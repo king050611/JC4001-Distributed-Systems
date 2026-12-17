@@ -104,19 +104,10 @@ def run_centralized(config: Config):
     if all(torch.equal(before, after) for before, after in zip(initial, model.parameters())):
         raise RuntimeError("Model parameters did not change during training")
 
-    # 快速检查只使用验证集。正式运行在最后一轮结束后评估一次测试集。
-    final_test = None
-    if not smoke:
-        test_loader = create_dataloader(test, config.batch_size, seed=config.seed)
-        final_test = evaluate(model, test_loader, criterion, device)
-        if final_test["num_samples"] != len(test):
-            raise RuntimeError("Incomplete test set evaluation")
-        logging.info("Test loss %.6f | Test accuracy %.2f%%", final_test["loss"], 100 * final_test["accuracy"])
-
-    _save_and_verify(model, directory / "model.pt", device, next(iter(validation_loader))[0])
-    _plot_history(directory)
+    # 训练阶段结束后先写 running 摘要，后处理全部成功后才标记 completed。
     summary = {
-        "experiment_name": name, "run_id": directory.name, "seed": config.seed,
+        "experiment_name": name, "experiment_type": "smoke_test" if smoke else "formal",
+        "experiment_status": "running", "run_id": directory.name, "seed": config.seed,
         "device": device, "requested_device": config.device,
         "python_version": platform.python_version(), "pytorch_version": torch.__version__,
         "cuda_available": torch.cuda.is_available(),
@@ -126,15 +117,61 @@ def run_centralized(config: Config):
         "learning_rate": config.learning_rate, "batch_size": config.batch_size, "epochs": epochs,
         "validation_ratio": config.validation_ratio, "target_accuracy": config.target_accuracy,
         "train_samples": training["num_samples"], "validation_samples": valid["num_samples"],
-        "test_samples": len(test), "test_samples_evaluated": final_test["num_samples"] if final_test else 0,
+        "test_samples": len(test), "test_samples_evaluated": 0,
         "final_train_loss": training["loss"], "final_train_accuracy": training["accuracy"],
         "final_validation_loss": valid["loss"], "final_validation_accuracy": valid["accuracy"],
-        "test_loss": final_test["loss"] if final_test else None,
-        "test_accuracy": final_test["accuracy"] if final_test else None,
+        "test_loss": None, "test_accuracy": None,
         "target_reached_epoch": first_target, "total_training_time_seconds": elapsed,
-        "model_path": "model.pt",
+        "model_path": None, "smoke_test": smoke,
     }
     (directory / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
-    logging.info("Validation target %.2f%% first reached: %s | Training %.2fs | Results: %s",
-                 100 * config.target_accuracy, first_target or "Not reached", elapsed, directory)
-    return summary
+
+    stage = "final_test"
+    try:
+        if not smoke:
+            test_loader = create_dataloader(test, config.batch_size, seed=config.seed)
+            final_test = evaluate(model, test_loader, criterion, device)
+            if final_test["num_samples"] != len(test):
+                raise RuntimeError("Incomplete test set evaluation")
+            summary["test_loss"] = final_test["loss"]
+            summary["test_accuracy"] = final_test["accuracy"]
+            summary["test_samples_evaluated"] = final_test["num_samples"]
+            logging.info("Test loss %.6f | Test accuracy %.2f%%", final_test["loss"], 100 * final_test["accuracy"])
+
+        stage = "model_save"
+        _save_and_verify(model, directory / "model.pt", device, next(iter(validation_loader))[0])
+        summary["model_path"] = "model.pt"
+        (directory / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+
+        stage = "plotting"
+        _plot_history(directory)
+
+        stage = "convergence_analysis"
+        from experiments.convergence import analyze_experiment, read_history, save_analysis
+
+        records = read_history(directory / "history.csv", step_key="epoch", time_key="epoch_time_seconds")
+        analysis = analyze_experiment(records, summary, run_id=summary["run_id"], step_label="Epoch")
+        save_analysis(records, analysis, directory / "analysis")
+
+        stage = "artifact_check"
+        required = ("history.csv", "summary.json", "model.pt", "accuracy.png", "loss.png",
+                    "analysis/convergence_summary.json", "analysis/convergence_accuracy.png",
+                    "analysis/convergence_loss.png")
+        missing = [name for name in required if not (directory / name).is_file()
+                   or (directory / name).stat().st_size == 0]
+        if missing:
+            raise RuntimeError("Missing experiment artifacts: " + ", ".join(missing))
+
+        summary["experiment_status"] = "completed"
+        summary["completed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        (directory / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+        logging.info("Validation target %.2f%% first reached: %s | Training %.2fs | Results: %s",
+                     100 * config.target_accuracy, first_target or "Not reached", elapsed, directory)
+        return summary
+    except Exception as exc:
+        summary["experiment_status"] = "failed"
+        summary["failed_stage"] = stage
+        summary["error"] = f"{type(exc).__name__}: {exc}"
+        (directory / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+        logging.error("Centralized postprocessing FAILED at %s | %s", stage, exc)
+        raise

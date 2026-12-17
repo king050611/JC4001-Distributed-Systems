@@ -984,10 +984,8 @@ def test_unsupported_client_fraction_is_rejected():
             run_framework_check(config)
 
 
-def test_federated_cli_defaults_and_remaining_future_mode(caplog):
+def test_federated_cli_defaults():
     args = parse_args(["--mode", "federated", "--communication-rounds", "3", "--smoke-test"])
     assert (args.mode, args.communication_rounds, args.smoke_test) == ("federated", 3, True)
     defaults = parse_args(["--mode", "federated"])
     assert defaults.communication_rounds is None and defaults.smoke_test is False
-    assert main(["--mode", "experiment"]) == 2
-    assert "experiment is not implemented" in caplog.text

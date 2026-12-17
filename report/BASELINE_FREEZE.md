@@ -148,9 +148,10 @@
 | `src/dataset.py` | `e37583f443526dcf...` | `07c74daf068b5644...` | 新增公共 `get_targets()` 与 `get_original_indices()`；旧 `_targets` 保留为别名，`inspect_dataset` 输出不变 |
 | `src/model.py` | `ae59c41b32d99d49...` | `e18bd993e71e4ab9...` | 新增 `state_dict_copy`、`validate_state_dict`、`state_dict_digest` 与 `PARAMETER_COUNT`；`MNISTMLP` 结构与 199,210 参数量不变 |
 | `federated_learning/partition.py` | 冻结时尚未创建 | `95e318d8328ad1ed...` | V2.3 数据划分模块；V2.5 公开 `index_digest()` 并保留 `_index_digest` 别名，划分算法与输出不变 |
-| `main.py` | `834b3c406a3ad1dc...` | `f7b4f2c913af5d6b...` | 新增 `--mode partition`、`--mode federated-check`、`--mode federated`、`--communication-rounds`、`--smoke-test` 等参数与分派逻辑，标题版本号改为 v2.5；`check` 与 `centralized` 分支未改动 |
+| `main.py` | `834b3c406a3ad1dc...` | `3238ecb9cba5d120...` | 新增 `--mode partition`、`--mode federated-check`、`--mode federated`、`--communication-rounds`、`--smoke-test`、`--experiment-suite`、`--experiment-id`、`--plan-only` 等参数与分派逻辑，标题版本号改为 v2.6；`check` 与集中式训练分支未改动 |
+| `centralized_learning/centralized.py` | `969035bf469e0118...` | `f5ba2e96d308f35f...` | V2.6 增加实验生命周期字段（running/completed/failed、failed_stage）与 `analysis/` 收敛分析调用；训练循环、优化器与超参数未变 |
 
-`config.py`、`src/trainer.py`、`centralized_learning/centralized.py` 的 SHA-256 与冻结时一致；`src/model.py` 只新增公共函数，模型结构未变。2026-12-17 复核时，`results/centralized/` 下正式实验五个文件的 SHA-256 与上表一致；V2.3 数据划分、V2.4 训练框架检查与 V2.5 联邦实验都没有向冻结目录写入文件。
+`config.py`、`src/trainer.py` 的 SHA-256 与冻结时一致；`src/model.py` 只新增公共函数，模型结构未变。`centralized.py` 只改变运行后的记录方式，不改变训练。2026-12-17 复核时，`results/centralized/` 下正式实验五个文件的 SHA-256 与上表一致；V2.3 数据划分、V2.4 训练框架检查、V2.5 联邦实验与 V2.6 实验都没有覆盖冻结文件。V2.5 之后联邦相关模块（client/server/aggregation/federated）与新增的 experiments 调度、对比模块属于新增能力，不计入 V2.1 基线的兼容性表。
 
 ## 版本标签
 
@@ -158,11 +159,12 @@
 | --- | --- | --- |
 | `v2.1-centralized-baseline` | `78ab926` | V2.1 集中式基线冻结 |
 | `v2.4-federated-framework` | `d488be0` | V2.4 Client / Server 单轮训练框架 |
+| `v2.5-federated-learning` | `d86ca2b` | V2.5 FedAvg 与多轮联邦训练 |
 
 ## 本次核验
 
 - `python main.py --mode check --device cpu --no-download` 通过（Python 3.13.7、PyTorch 2.15.0+cpu、CPU），输出参数量 199,210，检查点回读一致。
-- 2026-12-17 的测试记录：V2.3 完成时 98 项通过，V2.4 完成时 137 项通过，V2.5 完成时 `python -m pytest -q` 为 185 项通过（core 20、training 8、partition 40、convergence 29、federated 67、aggregation 21），0 失败，0 跳过。冻结当天的基线为 29 项通过。
+- 2026-12-17 的测试记录：V2.3 完成时 98 项通过，V2.4 完成时 137 项通过，V2.5 完成时 185 项通过，V2.6 完成时 `python -m pytest -q` 为 205 项通过（新增 `tests/test_experiments.py` 20 项），0 失败，0 跳过。冻结当天的基线为 29 项通过。
 - 已重新计算上表全部 SHA-256，并核对 `summary.json`、`history.csv` 与历史开发记录中的数值。
 - 2026-12-17 运行 `python -m experiments.convergence --run-dir results/centralized/run_20261213_220357_seed42_2zz_9_ye --output-dir results/analysis/centralized_baseline`，生成收敛摘要与两张图；分析前后 `history.csv` 与 `summary.json` 哈希不变。
 - 冻结时 `git status --porcelain` 为空，`v2.1-centralized-baseline` 标签指向冻结 Commit；当前工作区的后续提交未移动该标签。

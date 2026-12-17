@@ -206,5 +206,70 @@ Stage C 正式实验：
 
 - V2.6 可直接调用 `run_federated(config, smoke_test=False)` 运行 5/10/20 客户端与 IID / Non-IID 的组合，汇总各 `summary.json` 与 `analysis/convergence_summary.json`；统一比较最终验证/测试准确率、达到 95% 的最早轮次与耗时、累计处理样本与 SGD 步数（按实际记录核对）。
 
+## 2026-12-17 · V2.6 自动化实验与对比分析
+
+### 版本冻结与开发前检查
+
+- V2.5 提交 `d86ca2b` 打标签 `v2.5-federated-learning`；开发前 185 项测试通过、`--mode check` 通过。E01/E03/E05 通过新的 `validate_run`（配置、逐轮历史、client_history、模型摘要、收敛分析）核验并被复用，未重复训练。
+- 集中式 V2.1 基线 summary 无 `experiment_status`，作为 legacy 产物按真实字段与产物完整性接受；不得用缺失字段推断失败。
+
+### 生命周期修复
+
+- `run_federated` 与 `run_centralized` 训练结束后先写 `experiment_status=running`；依次执行 final_test（smoke 跳过）→ model_save（保存与回读）→ plotting → convergence_analysis → artifact_check，全部成功后才写 `completed`。
+- 后处理任一步异常写 `experiment_status=failed`、`failed_stage` 与 `error`，保留历史并继续抛出；训练阶段异常记 `failed_stage=training`。
+- 集中式新 run 现在也会在 `run_dir/analysis/` 生成收敛结果（复用 `experiments.convergence`）；E01 使用既有 `results/analysis/centralized_baseline/`。训练循环、模型、优化器与超参数未变。
+
+### 新增模块与入口
+
+- `experiments/run_experiments.py`：`ExperimentSpec`、`FIXED_EXPERIMENTS`（E01–E07）、`EXTENDED_EXPERIMENTS`（C01–C03）、明确登记的 `HISTORICAL_RUNS`（E01/E03/E05）、`validate_run`、`experiment_registry.json`、`run_experiment_suite`、`experiment_manifest.json` 与产物 SHA-256。
+- `experiments/comparison.py`：统一结果结构、`accuracy_thresholds`（80/85/90/92/95/97%）、`training_stage_rows`（10/20/30/50/75/100）、`compute_differences`、五类 CSV、`comparison_summary.json` 与 11 张对比图。
+- `main.py`：`--mode experiment` 接入 `--experiment-suite fixed|extended|all`、`--experiment-id`、`--plan-only`；调度参数不传入 `Config`；标题 v2.6。
+- `tests/test_experiments.py` 20 项；`test_core` / `test_federated` 删除“experiment 未实现返回 2”的旧断言，改为模式可解析检查（experiment 已实现）。
+
+### 正式实验（CPU，OMP/MKL 线程=2，种子 42）
+
+固定预算（30 步，总处理样本 1,620,000）：
+
+| ID | 方法 | Clients | 划分 | Test Acc | Target Step | Near Conv. | Time |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| E01 | Centralized | — | — | 97.80% | 7 | 14 | 292.32 s |
+| E02 | FedAvg | 5 | IID | 95.30% | null | 23 | 267.32 s |
+| E03 | FedAvg | 10 | IID | 93.54% | null | 22 | 280.90 s |
+| E04 | FedAvg | 20 | IID | 91.64% | null | 23 | 276.74 s |
+| E05 | FedAvg | 10 | Non-IID | 83.92% | null | 28 | 277.58 s |
+| E06 | FedAvg | 5 | Non-IID | 84.70% | null | 27 | 275.80 s |
+| E07 | FedAvg | 20 | Non-IID | 86.15% | null | 28 | 251.93 s |
+
+延长训练（100 步，总处理样本 5,400,000）：
+
+| ID | 方法 | Steps | Test Acc | Best Val Acc | Target Step | Near/Confirm | Plateau | Time |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| C01 | Centralized | 100 | 97.93% | 97.68% (81) | 7 | 16 / 18 | Confirmed（89） | 869.23 s |
+| C02 | FedAvg IID-10 | 100 | 96.53% | 95.95% (100) | 73 | 73 / 75 | Confirmed（95） | 873.00 s |
+| C03 | FedAvg Non-IID-10 | 100 | 91.12% | 90.55% (100) | null | 83 / 85 | Not Sustained | 850.97 s |
+
+- 新增四个固定 run：E02 `run_20261217_193307_iid_clients5_seed42_vsnq6i4e`、E04 `run_20261217_193739_iid_clients20_seed42_jw0yl1_h`、E06 `run_20261217_194219_non-iid_clients5_seed42_kgcaj4sb`、E07 `run_20261217_194658_non-iid_clients20_seed42_z3jc97yh`；延长 run：C01 `run_20261217_195129_seed42_x_9npakq`、C02 `run_20261217_200602_iid_clients10_seed42_2hfv_gex`、C03 `run_20261217_202039_non-iid_clients10_seed42_fhp9abfv`。
+- 最终对比目录 `results/comparison/run_20261217_203512_6o2fr0tv/`（all 复跑，10 个实验全部 reused）：7 个 CSV/JSON + `figures/` 11 张图 + `experiment_manifest.json`（10 条记录，含产物 SHA-256）。
+- 训练工作量核对：E02/E06 25,350 步（5 客户端 × 169 步 × 30）；E03/E05 25,500；E04/E07 25,800；C02/C03 85,000；C01 84,400（844 步/epoch × 100，由 ceil(54000/64) 推导）。所有实验累计处理样本 1,620,000 / 5,400,000。
+- 共同阈值（extended）：C01 80/85/90/92/95/97% 分别在第 1/1/2/3/7/20 步达到；C02 在 3/4/12/24/73 步达到 80–95%，97% 未达到；C03 在 22/36/87 步达到 80/85/90%，92% 以上未达到。完整见 `accuracy_thresholds.csv`。
+
+### 测试与回归
+
+- V2.6 完成后 `python -m pytest -q` 为 205 项通过（增加 `tests/test_experiments.py` 20 项；其余 185 项仍通过），0 失败 0 跳过；`--mode check` 通过。
+- 冻结的集中式五个文件 SHA-256 复核未变；V2.3 划分行为与测试不变；V2.4 federated-check 与 V2.5 联邦训练接口未破坏。
+- 新增对比校验：`validate_run` 拒绝 seed/配置不匹配、failed/smoke 状态、缺产物或历史不完整的结果；调度器复用前重新校验并记录 manifest。
+
+### 问题与说明
+
+- 开发测试时，旧测试仍断言 `--mode experiment` 返回 2；experiment 实现后该测试在 pytest 中触发了默认参数的 fixed 套件（无 OMP/MKL=2 设置），意外产生一个 completed 的 E02 结果与跑到 24/30 的 E04 部分结果。发现后终止进程，删除这两个运行目录、当时的 comparison 目录与 registry，修正测试为模式解析检查，然后在 OMP/MKL=2 下重新完整运行 E02/E04/E06/E07。正式记录均来自修正后的运行。
+- E01（V2.1）summary 没有 `experiment_status` 字段，按 legacy 规则接受；新产生的集中式与联邦结果都有完整状态字段。
+- C03 的平台期状态为 `Not Sustained`（候选窗口后出现进一步改善），不是 `Not Confirmed`；报告时分别如实记录。
+- 主要发现：固定预算下 IID 客户端越多最终测试准确率越低（5→10→20: 95.30→93.54→91.64）；Non-IID 在 5/10/20 为 84.70/83.92/86.15（不单调），且每客户端 2 shard 时异质程度随客户端数变化，不能把差异单独归因于客户端数。延长到 100 步，IID-10 达到 95%（第 73 轮）且平台期确认，测试 96.53%，与集中式差距从 4.26 缩到 1.40 pp；Non-IID 到 91.12%，仍未达到 95%，gap 13.88→6.81 pp。以上为观察，未做多随机种子重复，客户端漂移等解释未经独立测量证实。
+
+### 下一阶段
+
+V2.7 进入最终验收、代码精简与报告整理；V2.6 后不再扩展功能。
+
+
 
 

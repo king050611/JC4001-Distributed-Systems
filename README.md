@@ -1,8 +1,8 @@
 # JC4001 Distributed Systems
 
-**Distributed Systems: Centralized and Federated Learning**（V2.5）
+**Distributed Systems: Centralized and Federated Learning**（V2.6）
 
-项目在单机上以集中式学习为基线，后续将研究客户端数量和数据分布对联邦学习的影响。当前版本支持环境检查、完整的 MNIST 集中式训练、IID 与 Shard-based Non-IID 客户端数据划分、集中式训练历史的收敛分析、Client / Server 单轮框架检查，以及 FedAvg 多轮联邦学习训练；V2.1 集中式基线已冻结。
+项目在单机上以集中式学习为基线，后续将研究客户端数量和数据分布对联邦学习的影响。当前版本支持环境检查、集中式训练、IID 与 Shard-based Non-IID 数据划分、收敛分析、Client / Server 单轮框架检查、FedAvg 多轮联邦训练，以及 V2.6 自动化实验矩阵与对比分析；V2.1 集中式基线已冻结。
 
 ## 安装
 
@@ -154,6 +154,44 @@ FedAvg 对每个参数执行 `Σ (n_k / Σn) · w_k`，`n_k = ClientResult.num_s
 
 本轮正式结果：IID-10 最终验证 92.57%、测试 93.54%，Non-IID-10 最终验证 83.12%、测试 83.92%；两组都未达到 95% 目标，平台期均未确认。详细记录见 [report/DEVELOPMENT_LOG.md](report/DEVELOPMENT_LOG.md)。
 
+## V2.6 自动化实验与对比分析
+
+`--mode experiment` 运行实验调度器：先核验并复用已有正式实验，再补跑缺失实验，最后生成对比表与图。固定预算 7 组（E01–E07，30 步）与延长训练 3 组（C01–C03，100 步）保持同一模型、数据、种子与预算口径。
+
+| Group | ID | Method | Clients | Partition | Steps |
+| --- | --- | --- | ---: | --- | ---: |
+| Fixed | E01 | Centralized | — | — | 30 |
+| Fixed | E02 | FedAvg | 5 | IID | 30 |
+| Fixed | E03 | FedAvg | 10 | IID | 30 |
+| Fixed | E04 | FedAvg | 20 | IID | 30 |
+| Fixed | E05 | FedAvg | 10 | Non-IID | 30 |
+| Fixed | E06 | FedAvg | 5 | Non-IID | 30 |
+| Fixed | E07 | FedAvg | 20 | Non-IID | 30 |
+| Extended | C01 | Centralized | — | — | 100 |
+| Extended | C02 | FedAvg | 10 | IID | 100 |
+| Extended | C03 | FedAvg | 10 | Non-IID | 100 |
+
+```powershell
+# 查看计划（只做校验，不训练）
+.\\.venv\\Scripts\\python.exe main.py --mode experiment --experiment-suite all --plan-only
+# 运行固定预算 / 延长训练 / 全部
+.\\.venv\\Scripts\\python.exe main.py --mode experiment --experiment-suite fixed --device cpu --seed 42 --no-download
+.\\.venv\\Scripts\\python.exe main.py --mode experiment --experiment-suite extended --device cpu --seed 42 --no-download
+.\\.venv\\Scripts\\python.exe main.py --mode experiment --experiment-suite all --device cpu --seed 42 --no-download
+# 只跑单个实验
+.\\.venv\\Scripts\\python.exe main.py --mode experiment --experiment-id E02 --device cpu --seed 42 --no-download
+```
+
+调度器按明确登记的 Run ID 复用 E01、E03、E05，并校验配置（模型、优化器、学习率、种子、轮数、客户端数、划分、样本数、设备）、逐轮历史完整性、模型权重摘要与收敛分析文件；验证通过则在 manifest 中标记 `source=reused` 且不重训。不匹配配置、失败状态、Smoke Test 或缺失产物的结果不会复用。`results/comparison/experiment_registry.json` 记录已核验的 run 映射。
+
+实验生命周期统一为 `running → completed`：训练结束后先写入 `running` 摘要，完成最终测试（Smoke Test 跳过）、模型保存与回读验证、训练图表、收敛分析、产物完整性检查后才写 `completed`。任一步异常会写 `experiment_status=failed`、`failed_stage` 与 `error`，并保留已有的历史记录。
+
+每次调度输出到 `results/comparison/run_<timestamp>_<suffix>/`：`experiment_manifest.json`（实验索引、原始文件 SHA-256）、`fixed_budget_summary.csv`、`extended_training_summary.csv`、`convergence_comparison.csv`、`accuracy_thresholds.csv`、`training_budget_comparison.csv`、`comparison_summary.json` 和 `figures/`（11 张对比图，含客户端数量影响、IID vs Non-IID 的训练/验证曲线、固定预算最终测试准确率、按累计样本的集中式 vs 联邦收敛、延长训练、共同准确率阈值、训练成本）。
+
+共同阈值分析记录 80/85/90/92/95/97% 验证准确率首次达到的 step、累计处理样本与耗时；`training_budget_comparison.csv` 记录第 10/20/30/50/75/100 步的验证指标与较上一阶段的边际变化。集中式的累计样本和 SGD 步数由逐 epoch 的 `train_samples` 与 batch size 推导并在 `derived_fields` 中标注；联邦为记录值。所有训练时间都是单机顺序模拟的墙钟时间，不代表分布式或并行性能。
+
+本轮结果概览：固定预算下 E01 测试 97.80%；IID 5/10/20 客户端为 95.30% / 93.54% / 91.64%；Non-IID 5/10/20 为 84.70% / 83.92% / 86.15%。延长到 100 步后 C01 测试 97.93%、C02 96.53%（第 73 轮达到 95%）、C03 91.12%（未达到 95%，平台期 Not Sustained）。完整结果与图表在 `results/comparison/run_20261217_203512_6o2fr0tv/`。
+
 ## 目录与后续阶段
 
 | 路径 | 用途 |
@@ -166,6 +204,8 @@ FedAvg 对每个参数执行 `Σ (n_k / Σn) · w_k`，`n_k = ClientResult.num_s
 | `federated_learning/server.py` | 服务端：全局模型、轮次状态、结果校验、FedAvg 聚合入口与全局评估 |
 | `federated_learning/aggregation.py` | FedAvg：仅按 `num_samples` 做样本加权参数聚合 |
 | `federated_learning/federated.py` | 联邦学习业务入口：多轮训练、失败处理、实验记录与框架检查 |
+| `experiments/run_experiments.py` | V2.6 实验调度：实验矩阵、历史复用、状态与 manifest |
+| `experiments/comparison.py` | V2.6 对比分析：统一结果、阈值/阶段统计与图表 |
 | `federated_learning/` | 联邦学习流程，V2.6 在其上做多实验对比 |
 | `src/dataset.py` | MNIST 预处理、拆分、统计和 DataLoader |
 | `src/model.py` | 199,210 参数的 MNIST 2NN |
@@ -173,11 +213,13 @@ FedAvg 对每个参数执行 `Σ (n_k / Σn) · w_k`，`n_k = ClientResult.num_s
 | `tests/test_core.py`、`tests/test_training.py` | 基础检查、指标、训练入口和实验产物测试 |
 | `tests/test_partition.py`、`tests/test_convergence.py` | 数据划分完整性与统计测试、收敛分析测试 |
 | `tests/test_federated.py`、`tests/test_aggregation.py` | Client、Server 生命周期、多轮训练与 FedAvg 测试 |
+| `tests/test_experiments.py` | 实验矩阵、复用校验、生命周期、对比与 CLI 测试 |
 | `experiments/convergence.py` | 读取训练历史，计算目标达成、趋近收敛、平台期与过拟合指标 |
 | `experiments/` | 后续统一实验脚本目录 |
 | `results/centralized/`、`results/federated/` | 分别存放集中式训练结果与联邦数据划分结果 |
 | `results/federated/run_*/` | 联邦训练结果：历史、摘要、模型、图表与收敛分析 |
 | `results/federated/framework_checks/` | 单轮训练框架检查的 CSV 与 JSON 记录 |
+| `results/comparison/run_*/` | 实验 manifest、对比表、对比图与 comparison_summary.json |
 | `results/analysis/` | 收敛分析等派生结果，不写入冻结实验目录 |
 | `results/comparison/` | 后续集中式与联邦对比结果 |
 | `report/DEVELOPMENT_LOG.md` | 开发与验证记录 |
@@ -190,7 +232,7 @@ FedAvg 对每个参数执行 `Σ (n_k / Σn) · w_k`，`n_k = ClientResult.num_s
 | V2.3 | 基线冻结、收敛分析与 IID / Non-IID 客户端数据划分（已实现） | `python main.py --mode partition` |
 | V2.4 | Client 与 Server、单轮训练框架检查（已实现） | `python main.py --mode federated-check` |
 | V2.5 | FedAvg 聚合、多轮通信与正式联邦训练（已实现） | `python main.py --mode federated` |
-| V2.6 | 自动化实验与性能对比 | `python main.py --mode experiment` |
+| V2.6 | 自动化实验、延长训练与性能对比（已实现） | `python main.py --mode experiment` |
 | V2.7 | 图表、文档及最终验收 | 实验与报告目录 |
 
-`experiment` 模式尚未实现并返回退出码 2（计划在 V2.6 接入）；`federated-check` 只验证单轮框架，不等同于联邦训练。
+`federated-check` 只验证单轮框架，不等同于联邦训练；`experiment` 模式现已接入 V2.6 实验调度。V2.7 为最终验收、代码精简与报告整理阶段。

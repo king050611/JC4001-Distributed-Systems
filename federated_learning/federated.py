@@ -317,6 +317,7 @@ def run_federated(config, smoke_test=False):
         last_row = history_rows[-1] if history_rows else None
         summary.update({
             "experiment_status": "failed",
+            "failed_stage": "training",
             "error": f"{type(exc).__name__}: {exc}",
             "completed_rounds": len(history_rows),
             "final_global_state_sha256": state_dict_digest(server.get_global_parameters()),
@@ -337,21 +338,9 @@ def run_federated(config, smoke_test=False):
         raise
 
     training_time = perf_counter() - training_start
-    test_accuracy = test_loss = None
-    if not smoke_test:
-        test_metrics = server.evaluate_global(test_loader)
-        test_accuracy, test_loss = test_metrics["accuracy"], test_metrics["loss"]
-        logging.info("Test | Loss %.6f | Accuracy %.2f%%", test_loss, 100 * test_accuracy)
-    else:
-        logging.info("Smoke test: independent test split is not evaluated")
-    _save_and_verify_model(server.model, directory / "model.pt", device,
-                           next(iter(validation_loader))[0])
-    _plot_history(directory / "history.csv", directory, PARTITION_NAMES[config.partition_type],
-                  config.num_clients)
-
     last_row = history_rows[-1]
     summary.update({
-        "experiment_status": "completed",
+        "experiment_status": "running",
         "completed_rounds": len(history_rows),
         "final_global_state_sha256": state_dict_digest(server.get_global_parameters()),
         "total_processed_samples": sum(row["processed_samples"] for row in history_rows),
@@ -360,25 +349,71 @@ def run_federated(config, smoke_test=False):
         "final_train_loss": last_row["train_loss"],
         "final_validation_accuracy": last_row["validation_accuracy"],
         "final_validation_loss": last_row["validation_loss"],
-        "test_accuracy": test_accuracy,
-        "test_loss": test_loss,
         "target_reached_round": target_reached_round,
         "total_training_time_seconds": training_time,
         "total_aggregation_time_seconds": total_aggregation_time,
-        "model_path": "model.pt",
-        "model_reload_verified": True,
     })
     (directory / "summary.json").write_text(
         json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
-    analysis = _analyze_convergence(directory / "history.csv", directory, summary)
-    logging.info("Convergence | target round %s | near-convergence round %s (confirmed %s) | "
-                 "plateau %s | best validation %.2f%% (round %s)",
-                 analysis["target_reached_epoch"], analysis["near_convergence_epoch"],
-                 analysis["near_convergence_confirmed_epoch"], analysis["plateau_status"],
-                 100 * analysis["best_validation_accuracy"], analysis["best_validation_accuracy_epoch"])
-    logging.info("Training time %.2fs | Aggregation %.2fs | Results: %s",
-                 training_time, total_aggregation_time, directory)
-    return summary
+
+    stage = "final_test"
+    try:
+        if not smoke_test:
+            test_metrics = server.evaluate_global(test_loader)
+            summary["test_accuracy"] = test_metrics["accuracy"]
+            summary["test_loss"] = test_metrics["loss"]
+            logging.info("Test | Loss %.6f | Accuracy %.2f%%", test_metrics["loss"],
+                         100 * test_metrics["accuracy"])
+        else:
+            logging.info("Smoke test: independent test split is not evaluated")
+        (directory / "summary.json").write_text(
+            json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+
+        stage = "model_save"
+        _save_and_verify_model(server.model, directory / "model.pt", device,
+                               next(iter(validation_loader))[0])
+        summary["model_path"] = "model.pt"
+        summary["model_reload_verified"] = True
+
+        stage = "plotting"
+        _plot_history(directory / "history.csv", directory, PARTITION_NAMES[config.partition_type],
+                      config.num_clients)
+
+        stage = "convergence_analysis"
+        (directory / "summary.json").write_text(
+            json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+        analysis = _analyze_convergence(directory / "history.csv", directory, summary)
+
+        stage = "artifact_check"
+        required = ("history.csv", "client_history.csv", "summary.json", "model.pt",
+                    "accuracy.png", "loss.png", "analysis/convergence_summary.json",
+                    "analysis/convergence_accuracy.png", "analysis/convergence_loss.png")
+        missing = [name for name in required if not (directory / name).is_file()
+                   or (directory / name).stat().st_size == 0]
+        if missing:
+            raise RuntimeError("Missing experiment artifacts: " + ", ".join(missing))
+
+        summary["experiment_status"] = "completed"
+        summary["completed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        (directory / "summary.json").write_text(
+            json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+        logging.info("Convergence | target round %s | near-convergence round %s (confirmed %s) | "
+                     "plateau %s | best validation %.2f%% (round %s)",
+                     analysis["target_reached_epoch"], analysis["near_convergence_epoch"],
+                     analysis["near_convergence_confirmed_epoch"], analysis["plateau_status"],
+                     100 * analysis["best_validation_accuracy"],
+                     analysis["best_validation_accuracy_epoch"])
+        logging.info("Training time %.2fs | Aggregation %.2fs | Results: %s",
+                     training_time, total_aggregation_time, directory)
+        return summary
+    except Exception as exc:
+        summary["experiment_status"] = "failed"
+        summary["failed_stage"] = stage
+        summary["error"] = f"{type(exc).__name__}: {exc}"
+        (directory / "summary.json").write_text(
+            json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+        logging.error("Federated postprocessing FAILED at %s | %s", stage, exc)
+        raise
 
 
 def run_framework_check(config):

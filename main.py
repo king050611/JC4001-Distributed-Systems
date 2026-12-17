@@ -9,7 +9,7 @@ import tempfile
 
 from config import Config, PROJECT_ROOT, initialize_runtime
 
-PROJECT_TITLE = "JC4001 Distributed Systems: Centralized and Federated Learning v2.5"
+PROJECT_TITLE = "JC4001 Distributed Systems: Centralized and Federated Learning v2.6"
 
 
 def parse_args(argv=None):
@@ -30,6 +30,9 @@ def parse_args(argv=None):
     parser.add_argument("--local-epochs", type=int)
     parser.add_argument("--communication-rounds", type=int)
     parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--experiment-suite", choices=("fixed", "extended", "all"))
+    parser.add_argument("--experiment-id")
+    parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--download", action=argparse.BooleanOptionalAction, default=None)
     return parser.parse_args(argv)
 
@@ -102,12 +105,10 @@ def check(config: Config):
 def main(argv=None):
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if args.mode == "experiment":
-        logging.error("%s is not implemented in Step 1.", args.mode)
-        return 2
 
     overrides = {field: value for field, value in vars(args).items()
-                 if field not in ("mode", "smoke_test") and value is not None}
+                 if field not in ("mode", "smoke_test", "experiment_suite", "experiment_id",
+                                  "plan_only") and value is not None}
     try:
         config = replace(Config(), **overrides)
         if args.mode == "centralized":
@@ -126,6 +127,12 @@ def main(argv=None):
             from federated_learning.federated import run_federated
 
             run_federated(config, smoke_test=args.smoke_test)
+        elif args.mode == "experiment":
+            from experiments.run_experiments import run_experiment_suite
+
+            experiment_ids = None if args.experiment_id is None else [args.experiment_id]
+            run_experiment_suite(config, suite=args.experiment_suite or "fixed",
+                                 experiment_ids=experiment_ids, plan_only=args.plan_only)
         else:
             check(config)
             logging.info("Step 1 PASS")
