@@ -38,18 +38,31 @@ def create_dataloader(dataset, batch_size: int, *, shuffle: bool = False, seed: 
     )
 
 
-def _targets(dataset):
+def get_targets(dataset):
+    """读取数据集（含嵌套 Subset）的标签，按样本顺序返回一维张量。"""
     if isinstance(dataset, Subset):
         indices = torch.as_tensor(dataset.indices, dtype=torch.long)
-        return _targets(dataset.dataset)[indices]
+        return get_targets(dataset.dataset)[indices]
     return torch.as_tensor(dataset.targets, dtype=torch.long)
+
+
+def get_original_indices(dataset):
+    """把 Subset 的局部索引映射到底层数据集的索引，用于判断数据是否重叠。"""
+    if isinstance(dataset, Subset):
+        indices = torch.as_tensor(dataset.indices, dtype=torch.long)
+        return get_original_indices(dataset.dataset)[indices]
+    return torch.arange(len(dataset), dtype=torch.long)
+
+
+# 保留旧名称，避免已有调用失效。
+_targets = get_targets
 
 
 def inspect_dataset(dataset):
     if not len(dataset):
         raise ValueError("Cannot inspect an empty dataset")
     image, _ = dataset[0]
-    labels = _targets(dataset)
+    labels = get_targets(dataset)
     if labels.shape != (len(dataset),) or ((labels < 0) | (labels > 9)).any():
         raise ValueError("Expected one digit label in [0, 9] for each sample")
     return {

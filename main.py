@@ -9,12 +9,13 @@ import tempfile
 
 from config import Config, PROJECT_ROOT, initialize_runtime
 
-PROJECT_TITLE = "JC4001 Distributed Systems: Centralized and Federated Learning v2.1"
+PROJECT_TITLE = "JC4001 Distributed Systems: Centralized and Federated Learning v2.3"
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=PROJECT_TITLE)
-    parser.add_argument("--mode", default="check", choices=("check", "centralized", "federated", "experiment"))
+    parser.add_argument("--mode", default="check",
+                        choices=("check", "centralized", "partition", "federated", "experiment"))
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"))
     parser.add_argument("--seed", type=int)
     parser.add_argument("--batch-size", type=int)
@@ -22,6 +23,9 @@ def parse_args(argv=None):
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--results-dir", type=Path)
+    parser.add_argument("--num-clients", type=int)
+    parser.add_argument("--partition-type", choices=("iid", "non-iid"))
+    parser.add_argument("--shards-per-client", type=int)
     parser.add_argument("--download", action=argparse.BooleanOptionalAction, default=None)
     return parser.parse_args(argv)
 
@@ -105,6 +109,10 @@ def main(argv=None):
             from centralized_learning.centralized import run_centralized
 
             run_centralized(config)
+        elif args.mode == "partition":
+            from federated_learning.partition import run_partition
+
+            run_partition(config)
         else:
             check(config)
             logging.info("Step 1 PASS")

@@ -44,3 +44,69 @@
 - 正式运行 `results/centralized/run_20261213_220357_seed42_2zz_9_ye/` 使用 Python 3.13.7、PyTorch 2.15.0+cpu、CPU，进程的 OMP_NUM_THREADS 和 MKL_NUM_THREADS 均设为 2。种子 42，批次 64，SGD 学习率 0.01，交叉熵，模型参数 199,210。
 - 54,000 张训练图、6,000 张验证图。第 7 轮验证准确率首次达到 95%（95.02%）。完成 30 轮训练及验证共 292.32 秒。末轮训练准确率 99.26%，损失 0.030695，验证准确率 97.32%，损失 0.087864。最终模型在 10,000 张独立测试图上准确率 97.80%，损失 0.072737。
 - 已核对各轮样本数、CSV 与摘要、两图的绘图数据和权重回读结果。模型回读前后参数及固定输入输出一致。当前环境强制请求 CUDA 时按预期报错。GPU 训练和 PyCharm 图形界面尚未实测。
+
+## 2026-12-17 · V2.1 基线冻结与收敛分析
+
+### 基线冻结
+
+- 正式实验为 `results/centralized/run_20261213_220357_seed42_2zz_9_ye/`，逐轮 CSV 与 `summary.json` 的末轮数值、首个达标轮次、训练耗时均核对一致；`run_20261213_220332_seed42_y6ng205l` 是 1 轮快速验证，不作为基线。
+- 记录五个实验产物的 SHA-256 与冻结配置、运行环境，冻结记录写入 [BASELINE_FREEZE.md](BASELINE_FREEZE.md)。本地建立附注标签 `v2.1-centralized-baseline`，指向 `78ab926`。
+- 开发前回归：`pytest` 29 项通过，`python main.py --mode check --device cpu --no-download` 通过（CPU，PyTorch 2.15.0+cpu），工作区干净。
+
+### 收敛分析
+
+- 新增 `experiments/convergence.py`，只读 `history.csv` 与 `summary.json`，不依赖模型、训练器、客户端、服务端或 FedAvg。输出到 `results/analysis/centralized_baseline/`。
+- 30 轮数据：第 7 轮首次达到 95% 验证准确率（95.02%，累计 69.53 s）；最高验证准确率 97.40%（第 26 轮），最低验证损失 0.087359（第 29 轮）；趋近收敛阈值为最高准确率的 99%（0.96426），第 14–16 轮连续 3 轮达到并确认（第 16 轮准确率 96.82%，累计 158.40 s），之后到第 30 轮未再低于阈值。
+- 平台期未确认：5 轮窗口内没有窗口同时满足准确率极差不超过 0.002 与损失相对极差不超过 0.02，后段准确率极差常在 0.002–0.003，验证损失仍在下降。未把第 30 轮强行视为收敛轮次。
+- 未检测到过拟合：末轮泛化差距 0.0194 为全程最大，训练损失持续下降，但验证损失没有连续 3 轮上升。第 16 轮确认趋近收敛后继续训练 14 轮，验证准确率提高 0.50 个百分点，额外耗时 133.91 s。
+- 新增 `tests/test_convergence.py` 29 项，覆盖正常收敛、持续改善且未达标、单轮偶然达标、指标波动、明显过拟合、轮数不足、候选平台期缺少后续数据、后续改善推翻候选、重复或缺失或非法记录、CSV 读取、摘要一致性、产物写入不改原文件以及真实基线分析。分析前后原始 `history.csv` 与 `summary.json` 哈希一致。
+
+## 2026-12-17 · V2.3 IID / Non-IID 客户端数据划分
+
+### 设计与改动
+
+- 新增 `federated_learning/partition.py`：`partition_iid`、`partition_non_iid`、`partition_dataset`、`validate_partitions`、`summarize_partitions`、`save_partition_artifacts`、`run_partition`。返回 `{client_id: Subset}`，只在传入训练集上取索引。
+- `src/dataset.py` 新增公共函数 `get_targets` 与 `get_original_indices`，支持嵌套 Subset 的标签读取与原始索引映射；旧 `_targets` 保留为别名。
+- `main.py` 增加 `--mode partition`、`--num-clients`、`--partition-type`、`--shards-per-client`，标题改为 v2.3；`check` 与 `centralized` 分支未改动。`config.py` 字段与校验未变。
+- Non-IID 按标签稳定排序切 shard 后按种子打乱分片；客户端类别数由实际统计得到，不硬编码。图表只用 Matplotlib `Figure` 保存，不打开交互窗口。
+
+### 六组真实 MNIST 划分（54,000 训练图，种子 42）
+
+| 实验 | 客户端 | 分片/客户端 | 总样本 | 重复 | 缺失 | 平均类别数 | 平均 TVD | 客户端样本数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| IID-5 | 5 | — | 54,000 | 0 | 0 | 10.00 | 0.0091 | 10,800 |
+| IID-10 | 10 | — | 54,000 | 0 | 0 | 10.00 | 0.0136 | 5,400 |
+| IID-20 | 20 | — | 54,000 | 0 | 0 | 10.00 | 0.0224 | 2,700 |
+| Non-IID-5 | 5 | 2 | 54,000 | 0 | 0 | 3.60 | 0.7578 | 10,800 |
+| Non-IID-10 | 10 | 2 | 54,000 | 0 | 0 | 2.80 | 0.7621 | 5,400 |
+| Non-IID-20 | 20 | 2 | 54,000 | 0 | 0 | 2.20 | 0.7942 | 2,700 |
+
+产物目录（`results/federated/partitions/` 下）：
+
+- IID-5：`run_20261217_173230_iid_clients5_seed42_9ukncmlg`
+- IID-10：`run_20261217_173237_iid_clients10_seed42_o8om2jr1`
+- IID-20：`run_20261217_173244_iid_clients20_seed42_7qbxlzsp`
+- Non-IID-5：`run_20261217_173250_non-iid_clients5_seed42_z5mgl567`
+- Non-IID-10：`run_20261217_173257_non-iid_clients10_seed42_gbda287k`
+- Non-IID-20：`run_20261217_173303_non-iid_clients20_seed42_crrb_hiy`
+
+每组目录含 `partition_summary.json`、`client_distribution.csv`、`client_indices.json`、`label_distribution.png`、`label_heatmap.png`。
+
+### 完整性验证
+
+- 六组的 `assigned_samples`、`unique_samples` 均为 54,000，`duplicate_samples`、`unassigned_samples` 均为 0；客户端数与配置一致，无空客户端；54,000 可被 5、10、20 整除，客户端样本数完全相等。
+- 训练与验证比较映射后的原始索引，无交集；测试集是官方独立数据集，不按整数索引与训练集比较。六组摘要中 `validation_overlap_samples` 均为 0。
+- IID 各客户端都覆盖 10 个类别，主要类别比例约 11–12.7%，平均 TVD 0.009–0.022；Non-IID 平均类别数 3.6 / 2.8 / 2.2，主要类别比例约 49–59%，平均 TVD 0.758–0.794。5 客户端时每客户端 2 个 shard 实际得到 3–5 个类别，是分片跨越数字边界的结果；20 客户端时出现单类别客户端，属于分片随机组合的正常情况。
+- 相同种子重复运行得到相同索引；训练子集索引序列的 SHA-256 写入 `client_indices.json` 与摘要。客户端标签经 Subset 映射后与 `base.targets[train.indices[client.indices]]` 一致，嵌套 Subset 有单元测试覆盖。
+
+### 测试与回归
+
+- 开发前 29 项通过；完成后 `python -m pytest -v` 98 项全部通过（原有 29 + 数据划分 40 + 收敛分析 29），0 失败，0 跳过。
+- `python main.py --mode check --device cpu --no-download` 通过，参数量 199,210。
+- 冻结产物哈希复核未变；`results/` 被 `.gitignore` 忽略，未纳入版本控制。
+
+### 问题与说明
+
+- 首次运行六组划分实验时用 `Select-Object -First 3` 截断输出，PowerShell 提前关闭管道导致进程被终止。确认六个目录已写完但日志不完整后，删除这些目录并重新运行，当前保留的是完整日志的版本。
+- 柱状图图例最初覆盖柱形顶部，调整坐标留白后重跑全部六组，划分指标不变。
+
