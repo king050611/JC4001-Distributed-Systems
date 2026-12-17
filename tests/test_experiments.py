@@ -14,6 +14,7 @@ from config import Config, PROJECT_ROOT
 from experiments import comparison, run_experiments
 from experiments.comparison import (accuracy_thresholds, build_result, compute_differences,
                                      training_stage_rows, write_comparison_outputs)
+from experiments.convergence import analyze_history, read_history
 from experiments.run_experiments import (EXTENDED_EXPERIMENTS, FIXED_EXPERIMENTS, HISTORICAL_RUNS,
                                           ExperimentSpec, execute_experiment, experiment_config,
                                           run_experiment_suite, select_specs, validate_run)
@@ -133,9 +134,11 @@ def make_fake_federated_run(root, spec, base_config):
     torch.save(final, run_dir / "model.pt")
     for name in ("accuracy.png", "loss.png"):
         (run_dir / name).write_bytes(b"\x89PNG\r\n\x1a\nfake-image")
-    (run_dir / "analysis" / "convergence_summary.json").write_text(
-        json.dumps({"step_label": "Round", "total_steps": spec.steps,
-                    "source_run_id": run_dir.name}), encoding="utf-8")
+    records = read_history(run_dir / "history.csv", step_key="round", time_key="round_time_seconds")
+    analysis = analyze_history(records, step_label="Round", target_accuracy=base_config.target_accuracy)
+    analysis.update(source_run_id=run_dir.name, final_test_accuracy=summary["test_accuracy"],
+                    total_training_time_seconds=summary["total_training_time_seconds"])
+    (run_dir / "analysis" / "convergence_summary.json").write_text(json.dumps(analysis), encoding="utf-8")
     return run_dir
 
 
@@ -144,6 +147,28 @@ def update_summary(run_dir, **changes):
     summary = json.loads(path.read_text(encoding="utf-8"))
     summary.update(changes)
     path.write_text(json.dumps(summary), encoding="utf-8")
+
+
+def test_reuse_rejects_corrupt_convergence_and_missing_clients(tmp_path):
+    config = Config(results_dir=tmp_path)
+    spec = FIXED_EXPERIMENTS[1]
+    run_dir = make_fake_federated_run(tmp_path, spec, config)
+    hashes = run_experiments.artifact_hashes(run_dir)
+    analysis = run_dir / "analysis" / "convergence_summary.json"
+    summary = json.loads(analysis.read_text(encoding="utf-8"))
+    summary["final_validation_accuracy"] = 0
+    analysis.write_text(json.dumps(summary), encoding="utf-8")
+    assert "artifact SHA-256 mismatch: analysis/convergence_summary.json" in (
+        run_experiments.validate_artifact_hashes(hashes, run_dir))
+    (run_dir / "client_history.csv").unlink()
+    problems = validate_run(spec, run_dir, config)
+    assert "missing client_history.csv" in problems
+    assert "convergence final_validation_accuracy does not match recomputed history" in problems
+
+
+def test_duplicate_experiment_ids_are_rejected():
+    with pytest.raises(ValueError, match="Duplicate experiment IDs"):
+        select_specs(experiment_ids=["E02", "E02"])
 
 
 def test_experiment_matrices_and_unique_ids():

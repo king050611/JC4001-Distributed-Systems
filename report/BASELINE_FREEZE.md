@@ -178,3 +178,24 @@
 - `accuracy.png`、`loss.png` 只确认文件存在与哈希一致，未重新打开核对绘图数据。
 - 平台期未得到确认，这是判据未满足的结果，不代表训练已经停止改善。
 - 收敛分析只覆盖这一次运行与验证集指标；趋势判断不能替代多随机种子的重复实验。
+
+## V2.6 十组正式实验冻结及 V2.7 核验
+
+本地标签 `v2.6-experiment-baseline` 指向 `5a95acdb1452add53003440537c96a876dff4699`。V2.1、V2.4、V2.5 标签保留。正式对比目录为 `results/comparison/run_20261217_203512_6o2fr0tv`，其中的 Manifest 给出实际配置、来源目录及原始文件哈希。[SHA-256 清单](V2.6_SHA256SUMS.txt)覆盖 136 个原始运行、分析、分区及对比文件。
+
+| ID | Run ID | Test | Samples | SGD steps | Near (confirmed) | Plateau |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| E01 | `run_20261213_220357_seed42_2zz_9_ye` | 97.80% | 1620000 | 25320 | 14 (16) | Not Confirmed |
+| E02 | `run_20261217_193307_iid_clients5_seed42_vsnq6i4e` | 95.30% | 1620000 | 25350 | 23 (25) | Not Confirmed |
+| E03 | `run_20261217_181503_iid_clients10_seed42_lkv5vfs_` | 93.54% | 1620000 | 25500 | 22 (24) | Not Confirmed |
+| E04 | `run_20261217_193739_iid_clients20_seed42_jw0yl1_h` | 91.64% | 1620000 | 25800 | 23 (25) | Not Confirmed |
+| E05 | `run_20261217_182001_non-iid_clients10_seed42_qxphas6n` | 83.92% | 1620000 | 25500 | 28 (30) | Not Confirmed |
+| E06 | `run_20261217_194219_non-iid_clients5_seed42_kgcaj4sb` | 84.70% | 1620000 | 25350 | 27 (29) | Not Confirmed |
+| E07 | `run_20261217_194658_non-iid_clients20_seed42_z3jc97yh` | 86.15% | 1620000 | 25800 | 28 (30) | Not Confirmed |
+| C01 | `run_20261217_195129_seed42_x_9npakq` | 97.93% | 5400000 | 84400 | 16 (18) | Confirmed |
+| C02 | `run_20261217_200602_iid_clients10_seed42_2hfv_gex` | 96.53% | 5400000 | 85000 | 73 (75) | Confirmed |
+| C03 | `run_20261217_202039_non-iid_clients10_seed42_fhp9abfv` | 91.12% | 5400000 | 85000 | 83 (85) | Not Sustained |
+
+十组运行通过原 Manifest 哈希校验、模型键名、形状、dtype、有限值和参数量检查。联邦模型摘要与权重一致，六组客户端分区索引摘要与训练记录一致。按历史判据复算收敛，核对最终指标及 SGD 步数。五张 CSV 与历史表一致，十一张对比图从原始 CSV 重绘后逐像素一致。上述测试准确率来自冻结实验摘要，本次检查没有重新评估完整测试集。
+
+V2.7 加固实验产物复用和清单校验，单组对比只使用清单内该次完成的实验。集中式与联邦流程共用权重回读验证。原始训练和聚合参数保持冻结代码版本所用定义。

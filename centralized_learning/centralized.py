@@ -14,7 +14,7 @@ from torch import nn
 
 from config import Config, PROJECT_ROOT, initialize_runtime
 from src.dataset import create_dataloader, load_mnist, split_train_validation
-from src.model import MNISTMLP
+from src.model import MNISTMLP, save_and_verify_model as _save_and_verify
 from src.trainer import evaluate, train_one_epoch
 
 
@@ -36,19 +36,6 @@ def _plot_history(directory):
         axis.grid(alpha=0.25)
         axis.legend()
         figure.savefig(directory / f"{metric}.png", dpi=150)
-
-
-def _save_and_verify(model, path, device, inputs):
-    torch.save(model.state_dict(), path)
-    restored = MNISTMLP().to(device).eval()
-    restored.load_state_dict(torch.load(path, map_location=device, weights_only=True))
-    state = restored.state_dict()
-    if any(not torch.equal(value, state[key]) for key, value in model.state_dict().items()):
-        raise RuntimeError("Saved model parameters differ from the final model")
-    with torch.inference_mode():
-        inputs = inputs.to(device)
-        if not torch.equal(model.eval()(inputs), restored(inputs)):
-            raise RuntimeError("Reloaded model predictions differ")
 
 
 def run_centralized(config: Config):

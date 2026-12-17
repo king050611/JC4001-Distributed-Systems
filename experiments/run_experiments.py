@@ -1,4 +1,4 @@
-"""V2.6 experiment orchestration: experiment matrix, result reuse, manifest and analysis."""
+"""Experiment scheduling, provenance and result validation."""
 
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -18,7 +18,7 @@ from config import Config, PROJECT_ROOT
 from experiments.comparison import write_comparison_outputs
 from experiments.convergence import read_history, analyze_history
 from federated_learning.federated import run_federated
-from src.model import MNISTMLP, state_dict_digest
+from src.model import MNISTMLP, state_dict_digest, validate_state_dict
 
 
 @dataclass(frozen=True)
@@ -65,6 +65,8 @@ MAX_PROBLEM_LIST = 8
 def select_specs(suite="fixed", experiment_ids=None):
     if experiment_ids is not None:
         ids = [experiment_ids] if isinstance(experiment_ids, str) else list(experiment_ids)
+        if len(ids) != len(set(ids)):
+            raise ValueError("Duplicate experiment IDs")
         unknown = [experiment_id for experiment_id in ids if experiment_id not in EXPERIMENTS_BY_ID]
         if unknown:
             raise ValueError("Unknown experiment_id: " + ", ".join(unknown))
@@ -121,6 +123,14 @@ def artifact_hashes(run_dir, analysis_dir=None):
     return hashes
 
 
+def validate_artifact_hashes(expected, run_dir, analysis_dir=None):
+    if not isinstance(expected, dict) or not expected:
+        return ["missing artifact hashes"]
+    actual = artifact_hashes(run_dir, analysis_dir)
+    return [f"artifact SHA-256 mismatch: {name}" for name in expected.keys() | actual.keys()
+            if expected.get(name) != actual.get(name)]
+
+
 def _relative_path(path):
     try:
         return str(Path(path).resolve().relative_to(PROJECT_ROOT.resolve())).replace("\\", "/")
@@ -153,6 +163,13 @@ def validate_run(spec, run_dir, base_config, analysis_dir=None):
             rows = list(csv.DictReader(file))
     except (OSError, ValueError) as exc:
         return [f"unreadable result files: {exc}"]
+    if not isinstance(summary, dict) or summary.get("run_id") != run_dir.name:
+        return ["summary identity does not match the run directory"]
+    if not _close(summary.get("test_accuracy"), summary.get("test_accuracy")) or not (
+            0 <= float(summary["test_accuracy"]) <= 1):
+        problems.append("invalid test_accuracy")
+    if not _close(summary.get("test_loss"), summary.get("test_loss")) or float(summary["test_loss"]) < 0:
+        problems.append("invalid test_loss")
 
     if spec.method == "federated":
         if summary.get("experiment_status") != "completed":
@@ -208,7 +225,7 @@ def validate_run(spec, run_dir, base_config, analysis_dir=None):
         steps = [int(row[step_key]) for row in rows]
         if steps != list(range(1, spec.steps + 1)):
             problems.append("history steps are not consecutive from 1")
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, TypeError):
         problems.append("history step column is missing or invalid")
 
     metric_fields = ("train_loss", "train_accuracy", "validation_loss", "validation_accuracy")
@@ -256,14 +273,17 @@ def validate_run(spec, run_dir, base_config, analysis_dir=None):
                 total_steps = sum(int(row["optimizer_steps"]) for row in rows)
                 if summary.get("total_optimizer_steps") != total_steps:
                     problems.append("summary total_optimizer_steps does not match history")
-            except (KeyError, ValueError):
+            except (KeyError, ValueError, TypeError):
                 problems.append("federated history is missing required columns")
         else:
             try:
                 processed = sum(int(row["train_samples"]) for row in rows)
+                if any(int(row["train_samples"]) != 54000 or int(row["validation_samples"]) != 6000
+                       for row in rows):
+                    problems.append("centralized history has incorrect split sizes")
                 if processed != spec.steps * 54000:
                     problems.append(f"total processed samples {processed} != {spec.steps * 54000}")
-            except (KeyError, ValueError):
+            except (KeyError, ValueError, TypeError):
                 problems.append("centralized history is missing sample counts")
 
     if spec.method == "federated":
@@ -280,14 +300,17 @@ def validate_run(spec, run_dir, base_config, analysis_dir=None):
                 if client_rows:
                     required = ("round", "client_id", "num_samples", "processed_samples",
                                 "local_epochs", "train_accuracy", "train_loss",
-                                "training_time_seconds", "initial_global_state_sha256")
+                                "training_time_seconds", "initial_global_state_sha256", "optimizer_steps")
                     missing = [name for name in required if name not in client_rows[0]]
                     if missing:
                         problems.append("client_history missing columns: " + ", ".join(missing))
                     else:
-                        for round_id in range(1, spec.steps + 1):
-                            round_rows = [row for row in client_rows if int(row["round"]) == round_id]
-                            if len(round_rows) != spec.num_clients:
+                        by_round = {}
+                        for row in client_rows:
+                            by_round.setdefault(int(row["round"]), []).append(row)
+                        for round_id, history in enumerate(rows, 1):
+                            round_rows = by_round.get(round_id, [])
+                            if {int(row["client_id"]) for row in round_rows} != set(range(spec.num_clients)):
                                 problems.append(f"client_history round {round_id} has {len(round_rows)} rows")
                                 break
                             if sum(int(row["num_samples"]) for row in round_rows) != 54000:
@@ -299,13 +322,26 @@ def validate_run(spec, run_dir, base_config, analysis_dir=None):
                             if any(int(row["local_epochs"]) != 1 for row in round_rows):
                                 problems.append("client_history local_epochs is not 1")
                                 break
-            except (OSError, ValueError, KeyError):
+                            if any(int(row["num_samples"]) <= 0
+                                   or int(row["processed_samples"]) != int(row["num_samples"])
+                                   or int(row["optimizer_steps"]) != math.ceil(
+                                       int(row["num_samples"]) / base_config.batch_size)
+                                   or not 0 <= float(row["train_accuracy"]) <= 1
+                                   or not 0 <= float(row["train_loss"]) < math.inf
+                                   or not 0 <= float(row["training_time_seconds"]) < math.inf
+                                   for row in round_rows):
+                                problems.append(f"invalid client metrics in round {round_id}")
+                                break
+                            for field in ("processed_samples", "optimizer_steps"):
+                                if sum(int(row[field]) for row in round_rows) != int(history[field]):
+                                    problems.append(f"client_history {field} differs in round {round_id}")
+            except (OSError, ValueError, KeyError, TypeError):
                 problems.append("client_history.csv is unreadable")
 
     try:
         state = torch.load(run_dir / "model.pt", map_location="cpu", weights_only=True)
         model = MNISTMLP()
-        model.load_state_dict(state, strict=True)
+        validate_state_dict(model, state)
         parameters = sum(value.numel() for value in state.values())
         if parameters != 199210:
             problems.append(f"model has {parameters} parameters")
@@ -327,11 +363,21 @@ def validate_run(spec, run_dir, base_config, analysis_dir=None):
         try:
             convergence = json.loads(convergence_path.read_text(encoding="utf-8"))
             expected_label = "Epoch" if spec.method == "centralized" else "Round"
-            if convergence.get("step_label") != expected_label:
-                problems.append("convergence step_label does not match the method")
-            if convergence.get("total_steps") != spec.steps:
-                problems.append("convergence total_steps does not match the experiment")
-        except (OSError, ValueError):
+            time_key = "epoch_time_seconds" if spec.method == "centralized" else "round_time_seconds"
+            expected = analyze_history(read_history(run_dir / "history.csv", step_key=step_key,
+                                                    time_key=time_key),
+                                       step_label=expected_label, target_accuracy=base_config.target_accuracy)
+            expected.update(source_run_id=run_dir.name, final_test_accuracy=summary["test_accuracy"],
+                            total_training_time_seconds=summary["total_training_time_seconds"])
+            for key, value in expected.items():
+                actual = convergence.get(key)
+                equal = _close(actual, value) if type(value) is float else actual == value
+                if key not in convergence or not equal:
+                    problems.append(f"convergence {key} does not match recomputed history")
+            for key, digest in convergence.get("source_files", {}).items():
+                if key not in ("history.csv", "summary.json") or _sha256_file(run_dir / key) != digest:
+                    problems.append(f"convergence source SHA-256 mismatch: {key}")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             problems.append("convergence_summary.json is unreadable")
 
     return problems[:MAX_PROBLEM_LIST]
@@ -367,7 +413,7 @@ def _candidate_for(spec, registry):
         analysis_dir = Path(entry.get("analysis_directory", str(run_dir / "analysis")))
         if not analysis_dir.is_absolute():
             analysis_dir = PROJECT_ROOT / analysis_dir
-        return {"run_dir": run_dir, "analysis_dir": analysis_dir, "source": entry.get("source")}
+        return {"run_dir": run_dir, "analysis_dir": analysis_dir, "artifacts": entry.get("artifacts")}
     if spec.experiment_id in HISTORICAL_RUNS:
         run_dir = PROJECT_ROOT / HISTORICAL_RUNS[spec.experiment_id]
         analysis_dir = (PROJECT_ROOT / HISTORICAL_ANALYSIS[spec.experiment_id]
@@ -385,9 +431,9 @@ def _code_version():
     try:
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(PROJECT_ROOT),
                               capture_output=True, text=True, timeout=15).stdout.strip()
-        return {"git_head": head or None, "package_version": "V2.6"}
+        return {"git_head": head or None, "package_version": "V2.7"}
     except (OSError, subprocess.SubprocessError):
-        return {"git_head": None, "package_version": "V2.6"}
+        return {"git_head": None, "package_version": "V2.7"}
 
 
 def _manifest_record(spec, run_dir, analysis_dir, source, status, error=None, summary=None):
@@ -417,6 +463,9 @@ def run_experiment_suite(base_config, suite="fixed", experiment_ids=None, plan_o
         candidate = _candidate_for(spec, registry)
         if candidate is not None:
             problems = validate_run(spec, candidate["run_dir"], base_config, candidate["analysis_dir"])
+            if candidate.get("artifacts") is not None:
+                problems.extend(validate_artifact_hashes(candidate["artifacts"], candidate["run_dir"],
+                                                         candidate["analysis_dir"]))
             if not problems:
                 reusable[spec.experiment_id] = candidate
                 if plan_only:
@@ -453,7 +502,7 @@ def run_experiment_suite(base_config, suite="fixed", experiment_ids=None, plan_o
                 "experiment_id": spec.experiment_id, "run_id": summary.get("run_id"),
                 "run_directory": _relative_path(candidate["run_dir"]),
                 "analysis_directory": _relative_path(candidate["analysis_dir"]),
-                "source": "reused",
+                "source": "reused", "artifacts": record["artifacts"],
             }
             logging.info("REUSED %s | %s | validated %s", spec.experiment_id, record["run_id"],
                          record["run_directory"])
@@ -469,14 +518,14 @@ def run_experiment_suite(base_config, suite="fixed", experiment_ids=None, plan_o
             if problems:
                 raise RuntimeError("new run failed validation: " + "; ".join(problems))
             record = _manifest_record(spec, run_dir, analysis_dir, "new", "completed", summary=summary)
-            records.append(record)
             registry["experiments"][spec.experiment_id] = {
                 "experiment_id": spec.experiment_id, "run_id": summary.get("run_id"),
                 "run_directory": _relative_path(run_dir),
                 "analysis_directory": _relative_path(analysis_dir),
-                "source": "new",
+                "source": "new", "artifacts": record["artifacts"],
             }
             _save_registry(registry_path, registry)
+            records.append(record)
             logging.info("COMPLETED %s | %s", spec.experiment_id, summary.get("run_id"))
         except Exception as exc:
             logging.error("FAILED %s | %s: %s", spec.experiment_id, type(exc).__name__, exc)
@@ -491,30 +540,26 @@ def run_experiment_suite(base_config, suite="fixed", experiment_ids=None, plan_o
         "requested_experiment_ids": [spec.experiment_id for spec in specs],
         "code_version": _code_version(),
         "experiments": records,
+        "comparison_status": "skipped" if failed else "pending",
     }
-    (output_dir / "experiment_manifest.json").write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    manifest_path = output_dir / "experiment_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if failed:
         raise RuntimeError("Failed experiments: " + ", ".join(failed))
 
-    entries = []
-    for spec in ALL_EXPERIMENTS:
-        entry = registry["experiments"].get(spec.experiment_id)
-        if not entry:
-            continue
-        run_dir = Path(entry["run_directory"])
-        if not run_dir.is_absolute():
-            run_dir = PROJECT_ROOT / run_dir
-        analysis_dir = Path(entry.get("analysis_directory", str(run_dir / "analysis")))
-        if not analysis_dir.is_absolute():
-            analysis_dir = PROJECT_ROOT / analysis_dir
-        if validate_run(spec, run_dir, base_config, analysis_dir):
-            continue
-        entries.append({"experiment_id": spec.experiment_id, "experiment_group": spec.group,
-                        "method": spec.method, "run_dir": run_dir})
+    entries = [{"experiment_id": record["experiment_id"], "experiment_group": spec.group,
+                "method": spec.method, "run_dir": PROJECT_ROOT / record["run_directory"]}
+               for spec, record in zip(specs, records)]
     if entries:
-        write_comparison_outputs(entries, output_dir)
+        try:
+            write_comparison_outputs(entries, output_dir)
+        except Exception as exc:
+            manifest.update(comparison_status="failed", comparison_error=str(exc))
+            manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+            raise
+        manifest["comparison_status"] = "completed"
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
         logging.info("Comparison outputs written to %s", output_dir)
     return {"manifest": manifest, "comparison_directory": str(output_dir),
             "experiment_ids": [record["experiment_id"] for record in records]}

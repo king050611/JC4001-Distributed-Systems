@@ -417,10 +417,6 @@ def generate_figures(output_dir, results, step_tables):
             axis.grid(axis="y", alpha=0.25)
         figure.suptitle("Training Cost Comparison (Fixed Budget, Single-Machine Sequential Simulation)",
                         fontsize=12)
-        figure.text(0.5, 0.01,
-                    "Wall-clock time is a single-machine sequential simulation and does not represent "
-                    "distributed or parallel communication performance.",
-                    ha="center", fontsize=7)
         _save_figure(figure, figures_dir / "training_cost_comparison.png")
         created.append("training_cost_comparison.png")
 
@@ -510,15 +506,29 @@ def main(argv=None):
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args(argv)
+    from experiments.run_experiments import validate_artifact_hashes
+
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        raise ValueError("Comparison output directory must be empty")
     entries = []
+    seen = set()
     for record in manifest["experiments"]:
+        experiment_id = record["experiment_id"]
+        if experiment_id in seen:
+            raise ValueError(f"Duplicate experiment ID in manifest: {experiment_id}")
+        seen.add(experiment_id)
         if record.get("status") != "completed":
             continue
+        run_dir = PROJECT_ROOT / record["run_directory"]
+        analysis_dir = PROJECT_ROOT / record["analysis_directory"]
+        problems = validate_artifact_hashes(record.get("artifacts"), run_dir, analysis_dir)
+        if problems:
+            raise ValueError(f"{experiment_id}: " + "; ".join(problems))
         entries.append({"experiment_id": record["experiment_id"],
                         "experiment_group": record["experiment_spec"]["group"],
                         "method": record["experiment_spec"]["method"],
-                        "run_dir": PROJECT_ROOT / record["run_directory"]})
+                        "run_dir": run_dir})
     write_comparison_outputs(entries, args.output_dir)
     return 0
 

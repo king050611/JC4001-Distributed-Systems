@@ -20,7 +20,7 @@ import torch
 from config import PROJECT_ROOT, initialize_runtime
 from experiments.convergence import analyze_experiment, read_history, save_analysis
 from src.dataset import create_dataloader, get_original_indices, load_mnist, split_train_validation
-from src.model import MNISTMLP, PARAMETER_COUNT, state_dict_digest
+from src.model import PARAMETER_COUNT, save_and_verify_model as _save_and_verify_model, state_dict_digest
 
 from .client import Client
 from .partition import (PARTITION_NAMES, index_digest, partition_dataset, summarize_partitions,
@@ -82,20 +82,6 @@ def _validate_partition(train, validation, partitions):
 def _abort_open_round(server, reason):
     if server.state != IDLE and server.round_id is not None:
         server.abort_round(reason)
-
-
-def _save_and_verify_model(model, path, device, inputs):
-    torch.save(model.state_dict(), path)
-    restored = MNISTMLP().to(device).eval()
-    restored.load_state_dict(torch.load(path, map_location=device, weights_only=True))
-    current = model.state_dict()
-    restored_state = restored.state_dict()
-    if any(not torch.equal(current[name].detach().cpu(), restored_state[name].cpu()) for name in current):
-        raise RuntimeError("Saved global model parameters differ from the final model")
-    with torch.inference_mode():
-        inputs = inputs.to(device)
-        if not torch.equal(model.eval()(inputs), restored(inputs)):
-            raise RuntimeError("Reloaded global model predictions differ")
 
 
 def _plot_history(history_path, directory, partition_name, num_clients):

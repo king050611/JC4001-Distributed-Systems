@@ -63,3 +63,17 @@ def state_dict_digest(state_dict):
         digest.update(str(value.dtype).encode("utf-8"))
         digest.update(value.numpy().tobytes())
     return digest.hexdigest()
+
+
+def save_and_verify_model(model, path, device, inputs):
+    """Save final weights and verify the round-trip on a fixed batch."""
+    torch.save(model.state_dict(), path)
+    restored = MNISTMLP().to(device).eval()
+    restored.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+    restored_state = restored.state_dict()
+    if any(not torch.equal(value, restored_state[name]) for name, value in model.state_dict().items()):
+        raise RuntimeError("Reloaded model parameters differ")
+    with torch.inference_mode():
+        inputs = inputs.to(device)
+        if not torch.equal(model.eval()(inputs), restored(inputs)):
+            raise RuntimeError("Reloaded model predictions differ")

@@ -9,7 +9,7 @@ import tempfile
 
 from config import Config, PROJECT_ROOT, initialize_runtime
 
-PROJECT_TITLE = "JC4001 Distributed Systems: Centralized and Federated Learning v2.6"
+PROJECT_TITLE = "JC4001 Distributed Systems: Centralized and Federated Learning v2.7"
 
 
 def parse_args(argv=None):
